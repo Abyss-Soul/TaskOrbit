@@ -71,8 +71,9 @@ class Trial {
         const unsigned lane = write ? id : id - o.writers;
         std::array<unsigned char, 4093> sample{};
         if (sampled) {
-            for (unsigned j = 0; j + 32 <= sample.size(); j += 32) {
-                sample[j + (TaskOrbit::mix(key ^ (std::uint64_t{id} << 32) ^ j) & 31)] = 1;
+            for (unsigned j = 0; j < sample.size(); j += 32) {
+                const auto width = std::min<std::size_t>(32, sample.size() - j);
+                sample[j + TaskOrbit::mix(key ^ (std::uint64_t{id} << 32) ^ j) % width] = 1;
             }
         }
         ready.count_down();
@@ -87,6 +88,7 @@ class Trial {
                         boundary.arrive_and_drop();
                         return;
                     }
+                    if (r.calls == (1ull << 40)) throw std::length_error("P08 counter limit");
                     auto* word = &input[i];
                     const bool measure = sampled && sample[r.calls % sample.size()] != 0;
                     ++r.calls;
@@ -164,7 +166,18 @@ public:
           offered(o.mode == "audit" ? o.items : 0), accepted(offered.size()),
           consumed(offered.size()), records(count), progress(count), boundary(count),
           ready(count), remaining(o.readers) {
-        for (unsigned i = 0; i < input.size(); ++i) input[i] = key ^ i;
+        for (unsigned id = 0; id < count; ++id) {
+            const auto tag = std::uintptr_t{id} * 2 + 1;
+            if (reinterpret_cast<std::uintptr_t>(reinterpret_cast<void*>(tag)) != tag) {
+                throw std::runtime_error("unsupported thread marker");
+            }
+        }
+        for (unsigned i = 0; i < input.size(); ++i) {
+            if (reinterpret_cast<std::uintptr_t>(&input[i]) & 1) {
+                throw std::runtime_error("unaligned input");
+            }
+            input[i] = key ^ i;
+        }
     }
 
     /// Runs once from an exclusive coordinator and adds a fully verified trial to total.

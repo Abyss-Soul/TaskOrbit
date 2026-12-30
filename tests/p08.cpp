@@ -4,6 +4,57 @@
 #include <sys/wait.h>
 
 namespace TaskOrbit::P08 {
+struct Script {
+    bool stale{};
+    bool stopped[4]{};
+    unsigned next{1};
+    std::latch hit[5]{std::latch(1), std::latch(1), std::latch(1), std::latch(1), std::latch(1)};
+    std::latch resume[4]{std::latch(1), std::latch(1), std::latch(1), std::latch(1)};
+
+    /// Suspends the first worker at index i until released by its peer.
+    /// One writer per index. No result. Requires a live script and matching peer.
+    void pause(unsigned i) {
+        if (!stopped[i]) {
+            stopped[i] = true;
+            hit[i].count_down();
+            resume[i].wait();
+        }
+    }
+
+    /// Drives a fixed real-thread history from step, ticket and worker id.
+    /// Participants may block at distinct latches. No return or external mutation.
+    void event(unsigned step, std::uint64_t ticket, int id) {
+        if (stale) {
+            if (step == 2 && id == 0 && ticket == 0) pause(0);
+            if (step == 3 && id == 1 && ticket == 0) pause(1);
+            if (step == 6 && id == 3 && ticket == 4) pause(2);
+        } else if (step == 1 && ticket < 4 && id == static_cast<int>(ticket % 2)) {
+            pause(ticket);
+        } else if (step == 4 && id == 0) {
+            hit[4].count_down();
+        } else if (step == 3 && id == 2 && ticket == next && ticket <= 3) {
+            ++next;
+            resume[ticket - 1].count_down();
+            hit[ticket + 1].wait();
+            if (ticket == 3) resume[3].count_down();
+        }
+    }
+};
+
+inline TaskOrbit::P08::Script* script{};
+
+/// Inserts value through an exclusive participant id on the shared two-slot queue.
+/// Concurrent with the scripted readers and writers. No return. Allocation may throw.
+void insert(::LPRQueue<std::uint64_t, false, 2, false>& queue, std::uint64_t* value, int id) {
+    queue.enqueue(value, id);
+}
+
+/// Uses exclusive participant id to read queue and write the private result slot.
+/// Concurrent with scripted peers. No return. The caller joins before observing result.
+void remove(::LPRQueue<std::uint64_t, false, 2, false>& queue, std::uint64_t*& result, int id) {
+    result = queue.dequeue(id);
+}
+
 struct Replay {
     ::LPRQueue<std::uint64_t, false, 2, false>* ring{};
     ::FAAArrayQueue<std::uint64_t, false, 2, false>* array{};
@@ -14,6 +65,7 @@ struct Replay {
 inline thread_local TaskOrbit::P08::Replay replay;
 
 void probe(unsigned step, std::uint64_t ticket, int id) {
+    if (TaskOrbit::P08::script) TaskOrbit::P08::script->event(step, ticket, id);
     auto& r = TaskOrbit::P08::replay;
     if (step == 5 && r.array && id == 1 && r.scenario == 5) {
         r.scenario = 0;
@@ -49,6 +101,60 @@ void probe(unsigned step, std::uint64_t ticket, int id) {
         EXPECT_EQ(r.ring->dequeue(1), &r.words[2]);
     }
 }
+}
+
+/// Forces two writers to lose alternating tickets while one dequeue remains pending.
+/// Requires exclusive script installation and three worker ids. No inputs or result.
+TEST(P08, BoundedClose) {
+    auto q = std::make_unique<::LPRQueue<std::uint64_t, false, 2, false>>(3);
+    std::uint64_t a = 1, b = 2;
+    TaskOrbit::P08::Script schedule;
+    TaskOrbit::P08::script = &schedule;
+    std::jthread first(TaskOrbit::P08::insert, std::ref(*q), &a, 0);
+    schedule.hit[0].wait();
+    std::jthread second(TaskOrbit::P08::insert, std::ref(*q), &b, 1);
+    schedule.hit[1].wait();
+    EXPECT_EQ(q->dequeue(2), &a);
+    first.join();
+    second.join();
+    TaskOrbit::P08::script = nullptr;
+    EXPECT_TRUE(schedule.hit[4].try_wait());
+    EXPECT_EQ(q->dequeue(2), &b);
+    EXPECT_EQ(q->dequeue(2), nullptr);
+}
+
+/// Holds a reader across two cycles while a later reader has claimed the new value.
+/// Requires exclusive script installation and four ids. No inputs or return.
+TEST(P08, StaleReader) {
+    auto q = std::make_unique<::LPRQueue<std::uint64_t, false, 2, false>>(4);
+    std::uint64_t words[]{1, 2, 3, 4};
+    std::uint64_t* old = words;
+    std::uint64_t* fresh = nullptr;
+    TaskOrbit::P08::Script schedule;
+    schedule.stale = true;
+    TaskOrbit::P08::script = &schedule;
+    std::jthread writer(TaskOrbit::P08::insert, std::ref(*q), words, 0);
+    schedule.hit[0].wait();
+    std::jthread late(TaskOrbit::P08::remove, std::ref(*q), std::ref(old), 1);
+    schedule.hit[1].wait();
+    q->enqueue(&words[1], 2);
+    EXPECT_EQ(q->dequeue(3), &words[1]);
+    q->enqueue(&words[2], 2);
+    EXPECT_EQ(q->dequeue(3), &words[2]);
+    q->enqueue(&words[3], 2);
+    std::jthread reader(TaskOrbit::P08::remove, std::ref(*q), std::ref(fresh), 3);
+    schedule.hit[2].wait();
+    schedule.resume[1].count_down();
+    late.join();
+    schedule.resume[2].count_down();
+    reader.join();
+    schedule.resume[0].count_down();
+    writer.join();
+    TaskOrbit::P08::script = nullptr;
+    EXPECT_EQ(old, nullptr);
+    EXPECT_EQ(fresh, &words[3]);
+    EXPECT_EQ(q->dequeue(1), &words[0]);
+    EXPECT_EQ(q->dequeue(1), nullptr);
 }
 
 /// Replays cancellation below capacity, stale snapshots and a lagging tail.

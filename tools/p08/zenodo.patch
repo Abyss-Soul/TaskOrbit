@@ -73,6 +73,10 @@
 +#endif
 @@ -109,0 +123 @@
 +                if (cell.idx.load() != cell_idx) continue;
+@@ -114,0 +129,3 @@
++#ifdef TASKORBIT_P08_TEST
++                        TaskOrbit::P08::probe(6, headticket, tid);
++#endif
 --- a/FAAArrayQueue.hpp
 +++ b/FAAArrayQueue.hpp
 @@ -92,2 +92,2 @@
