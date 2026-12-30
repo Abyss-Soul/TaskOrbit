@@ -50,7 +50,7 @@ target_link_libraries(TaskOrbitSchedules PRIVATE TaskOrbitTrace Threads::Threads
 add_test(NAME Schedules COMMAND TaskOrbitSchedules)
 set_tests_properties(Schedules PROPERTIES TIMEOUT 300)
 
-add_executable(TaskOrbitTests tests/platform.cpp tests/model.cpp)
+add_executable(TaskOrbitTests tests/platform.cpp tests/native.cpp tests/model.cpp)
 target_include_directories(TaskOrbitTests PRIVATE src)
 target_link_libraries(TaskOrbitTests PRIVATE TaskOrbit Threads::Threads GTest::gtest_main)
 add_test(NAME Native COMMAND TaskOrbitTests)

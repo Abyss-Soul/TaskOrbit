@@ -420,16 +420,21 @@ TEST(S10, RevalidationS11) {
             for (unsigned i = committed ? 1 : 0; i < 3; ++i) {
                 TaskOrbit::pop(q, *t, i);
             }
+            TaskOrbit::push(q, *t, 33);
             auto& old = *TaskOrbit::Detail::Inspect::entry(q, 0).segment;
             if (point == TaskOrbit::Detail::Event::Root) {
                 TaskOrbit::push(q, *t, 4);
                 EXPECT_EQ(old.life, 1u);
                 TaskOrbit::pop(q, *t, 3);
+                TaskOrbit::pop(q, *t, 33);
                 TaskOrbit::pop(q, *t, 4);
                 TaskOrbit::push(q, *t, 3);
             } else {
                 EXPECT_EQ(q.tryPush(*t, 4), TaskOrbit::Status::NoSegment);
                 EXPECT_EQ(old.life, 0u);
+                TaskOrbit::pop(q, *t, 3);
+                TaskOrbit::pop(q, *t, 33);
+                TaskOrbit::push(q, *t, 3);
             }
             p.finish();
             if (kind == 'r' && point != TaskOrbit::Detail::Event::Release) {
@@ -506,6 +511,9 @@ TEST(S17, Progress) {
             }
             for (unsigned i = 0; i < test.drain; ++i) {
                 TaskOrbit::pop(q, *t, i);
+            }
+            if (test.fill == 32) {
+                TaskOrbit::push(q, *t, 32);
             }
             TaskOrbit::Pause p(q, test.kind, test.point);
             std::uint64_t out = 0;
