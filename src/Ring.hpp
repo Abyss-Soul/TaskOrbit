@@ -15,7 +15,7 @@ enum class Event {
     Root, Protected, Verified, Release, Ticket, Metadata, Claimed, Returned,
     Publish, Published, Help, Retry, Read, Write, End, Tail, Head, Retired,
     Scan, Checking, Blocked, Reuse, Reset, Prepared, Linked, Rollback,
-    BeforeReady, Ready, Allocate, PushItem, PopItem, Count
+    BeforeReady, Ready, Allocate, PushItem, PopItem, Observed, Miss, Recheck, Count
 };
 
 #ifdef TASKORBIT_TRACE

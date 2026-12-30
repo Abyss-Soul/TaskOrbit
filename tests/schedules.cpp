@@ -693,4 +693,42 @@ TEST(Growth, Forced) {
     EXPECT_GT(reuse, 0u);
     std::cout << "links=" << links << " rollback=" << rollbacks << " reuse=" << reuse << '\n';
 }
+
+/// Exercises stale Free and Retired CAS snapshots with a second successful grower.
+/// Three distinct owners. No parameters or return. Checks retry and delayed publication.
+TEST(S11, SnapshotLoss) {
+    for (bool retired : {false, true}) {
+        for (int repeat = 0; repeat < 100; ++repeat) {
+            TaskOrbit::LockFreeQueue q(4, 3, 2, 2);
+            auto t = q.tryRegister();
+            if (retired) {
+                for (unsigned j = 0; j < 5; ++j) {
+                    TaskOrbit::push(q, *t, j);
+                }
+                for (unsigned j = 0; j < 5; ++j) {
+                    TaskOrbit::pop(q, *t, j);
+                }
+            }
+            for (unsigned j = 0; j < 4; ++j) {
+                TaskOrbit::push(q, *t, j);
+            }
+            TaskOrbit::Pause first(q, 'w', TaskOrbit::Detail::Event::Observed, 6);
+            TaskOrbit::Pause stale(q, 'r', TaskOrbit::Detail::Event::Protected);
+            TaskOrbit::push(q, *t, 4);
+            for (unsigned j = 0; j < 5; ++j) {
+                TaskOrbit::pop(q, *t, j);
+            }
+            first.step(TaskOrbit::Detail::Event::Miss);
+            stale.step(TaskOrbit::Detail::Event::Recheck);
+            TaskOrbit::progress(q, *t);
+            stale.finish();
+            EXPECT_EQ(stale.status, TaskOrbit::Status::Empty);
+            first.finish();
+            EXPECT_EQ(first.status, TaskOrbit::Status::Ok);
+            TaskOrbit::pop(q, *t, 6);
+            TaskOrbit::Detail::Inspect::check(q);
+            ASSERT_FALSE(::testing::Test::HasFailure());
+        }
+    }
+}
 }

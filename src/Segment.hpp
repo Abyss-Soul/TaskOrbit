@@ -43,6 +43,7 @@ struct Pin {
                 TaskOrbit::Detail::trace(TaskOrbit::Detail::Event::Verified, id);
                 return;
             }
+            TaskOrbit::Detail::trace(TaskOrbit::Detail::Event::Recheck, id);
             slot.hazard.store(TaskOrbit::Detail::none);
         }
     }

@@ -81,12 +81,17 @@ std::uint64_t TaskOrbit::LockFreeQueue::acquire(TaskOrbit::Participant& token) n
         TaskOrbit::Detail::trace(TaskOrbit::Detail::Event::Scan, id);
         auto& state = entries_[id].state;
         auto expected = state.load();
+        if (expected != TaskOrbit::Detail::Free && expected != TaskOrbit::Detail::Retired) {
+            continue;
+        }
+        TaskOrbit::Detail::trace(TaskOrbit::Detail::Event::Observed, id, expected);
         if (expected == TaskOrbit::Detail::Free &&
             state.compare_exchange_strong(expected, TaskOrbit::Detail::InUse)) {
             return id;
         }
         if (expected != TaskOrbit::Detail::Retired ||
             !state.compare_exchange_strong(expected, TaskOrbit::Detail::Checking)) {
+            TaskOrbit::Detail::trace(TaskOrbit::Detail::Event::Miss, id);
             continue;
         }
         // A hazard snapshot taken before exclusive Checking could belong to another life.

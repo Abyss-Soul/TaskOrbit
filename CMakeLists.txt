@@ -82,8 +82,9 @@ target_link_libraries(TaskOrbitBenchTrace PRIVATE TaskOrbitTrace Threads::Thread
 add_test(NAME BenchTrace COMMAND TaskOrbitBenchTrace bulk 2 1 4 2 4 8 1 18 0 2 0 4 flat)
 set_tests_properties(BenchTrace PROPERTIES TIMEOUT 150)
 
-add_executable(TaskOrbitCommands tests/commands.cpp)
-target_link_libraries(TaskOrbitCommands PRIVATE GTest::gtest_main)
+add_executable(TaskOrbitCommands tests/commands.cpp tests/resources.cpp)
+target_include_directories(TaskOrbitCommands PRIVATE tools)
+target_link_libraries(TaskOrbitCommands PRIVATE GTest::gtest_main TaskOrbitTrace Threads::Threads)
 add_dependencies(TaskOrbitCommands TaskOrbitStress TaskOrbitStressTrace TaskOrbitBench TaskOrbitBenchTrace TaskOrbitPlot)
 add_test(NAME Commands COMMAND TaskOrbitCommands)
 set_tests_properties(Commands PROPERTIES TIMEOUT 180 WORKING_DIRECTORY "$<TARGET_FILE_DIR:TaskOrbitCommands>")

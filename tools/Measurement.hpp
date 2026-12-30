@@ -3,7 +3,7 @@
 #include "Metrics.hpp"
 #include <TaskOrbit/LockFreeQueue.hpp>
 #ifdef TASKORBIT_TRACE
-#include "Ring.hpp"
+#include "Segment.hpp"
 #endif
 #include <atomic>
 #include <cstdlib>
@@ -14,6 +14,23 @@
 #include <mutex>
 #include <random>
 #include <thread>
+
+#ifdef TASKORBIT_TRACE
+namespace TaskOrbit::Detail {
+struct Inspect {
+    /// Samples only atomic directory states of a live queue, concurrently with data operations.
+    /// Returns Free, InUse, Retired and Checking counts, not a simultaneous snapshot.
+    static std::array<std::uint64_t, 4> resources(const TaskOrbit::LockFreeQueue& queue) noexcept {
+        std::array<std::uint64_t, 4> counts{};
+        const auto ready = queue.ready_.load();
+        for (std::uint64_t i = 0; i < ready; ++i) {
+            ++counts[queue.entries_[i].state.load()];
+        }
+        return counts;
+    }
+};
+}
+#endif
 
 namespace TaskOrbit {
 struct Parameters {
@@ -302,6 +319,9 @@ struct Measurement {
     bool run(bool report) {
         running.store(samples.size());
         std::vector<std::uint64_t> boundaries(args.seconds + 1);
+#ifdef TASKORBIT_TRACE
+        std::vector<std::array<std::uint64_t, 4>> resources(args.seconds + 1);
+#endif
         std::vector<std::jthread> threads;
         try {
             for (unsigned i = 0; i < samples.size(); ++i) {
@@ -325,6 +345,11 @@ struct Measurement {
             }
             phase.store(i);
             boundaries[i - 1] = TaskOrbit::now() - start;
+#ifdef TASKORBIT_TRACE
+            if (queue) {
+                resources[i - 1] = TaskOrbit::Detail::Inspect::resources(*queue);
+            }
+#endif
             const auto current = heartbeat.load();
             stalled = current == previous ? stalled + 1 : 0;
             previous = current;
@@ -357,6 +382,11 @@ struct Measurement {
         threads.clear();
         const auto elapsed = TaskOrbit::now() - start;
         boundaries.back() = elapsed;
+#ifdef TASKORBIT_TRACE
+        if (queue) {
+            resources.back() = TaskOrbit::Detail::Inspect::resources(*queue);
+        }
+#endif
         const double cpu = double(std::clock() - cpuStart) / CLOCKS_PER_SEC;
         std::vector<TaskOrbit::Window> windows(args.seconds + 1);
         TaskOrbit::Histogram push, pop, front, back;
@@ -384,32 +414,60 @@ struct Measurement {
             elapsed <= (args.seconds + 120ull) * 1000000000;
         if (report || !valid) {
 #ifdef TASKORBIT_TRACE
+            TaskOrbit::Histogram preparedTimes, growthTimes;
             std::cout << "thread,links,rollbacks,scans,reused,retired,blocked,retries,helps,prepare99_ns,growth99_ns,fq_retry,aq_retry,fq_help,aq_help\n";
             for (unsigned i = 0; i < samples.size(); ++i) {
                 const auto& s = samples[i];
+                preparedTimes.add(s.preparing);
+                growthTimes.add(s.growth);
                 std::cout << i << ',' << s.links << ',' << s.rollbacks << ',' << s.scans << ','
                           << s.reclaimed << ',' << s.retired << ',' << s.blocked << ',' << s.retries
                           << ',' << s.helps << ',' << s.preparing.quantile(990) << ','
                           << s.growth.quantile(990) << ',' << s.fqRetry << ',' << s.aqRetry << ','
                           << s.fqHelp << ',' << s.aqHelp << '\n';
             }
+            std::cout << "overall_growth,prepare_n,prepare99_ns,link_n,link99_ns\n"
+                      << "all," << preparedTimes.count << ',' << preparedTimes.quantile(990) << ','
+                      << growthTimes.count << ',' << growthTimes.quantile(990) << '\n';
 #endif
-            std::cout << "second,A,E,D,write_calls,read_calls,empty,pressure,partial,affected,samples,p99_ns,p999_ns,boundary_ns\n";
+            std::cout << "second,A,E,D,write_calls,read_calls,empty,pressure,partial,affected,samples,p99_ns,p999_ns,boundary_ns,ten_n,ten99_ns,pre30_n,pre30_99_ns"
+#ifdef TASKORBIT_TRACE
+                         ",free,inuse,retired,checking"
+#endif
+                         "\n";
             TaskOrbit::Window total;
             std::uint64_t actual = 0;
-            TaskOrbit::Histogram measured;
+            TaskOrbit::Histogram measured, ten, pre;
             for (unsigned i = 0; i <= args.seconds; ++i) {
                 const auto& w = windows[i];
                 if (i == args.seconds) {
                     actual = total.popped;
                     measured = total.latency;
                 }
+                if (i < 30 && i < args.seconds) {
+                    pre.add(w.latency);
+                }
+                if (i < args.seconds) {
+                    ten.add(w.latency);
+                }
+                const bool mark = (i + 1) % 10 == 0 && i < args.seconds;
                 total.merge(w);
                 std::cout << i + 1 << ',' << (args.rate ? plan.cumulative[std::min(i + 1, args.seconds)]
                     : total.pushed) << ',' << total.pushed << ',' << total.popped << ',' << w.writes
                     << ',' << w.reads << ',' << w.empty << ',' << w.pressure << ',' << w.partial
                     << ',' << w.affected << ',' << w.latency.count << ',' << w.latency.quantile(990)
-                    << ',' << w.latency.quantile(999) << ',' << boundaries[i] << '\n';
+                    << ',' << w.latency.quantile(999) << ',' << boundaries[i]
+                    << ',' << (mark ? ten.count : 0) << ',' << (mark ? ten.quantile(990) : -1)
+                    << ',' << pre.count << ',' << pre.quantile(990);
+#ifdef TASKORBIT_TRACE
+                for (auto count : resources[i]) {
+                    std::cout << ',' << count;
+                }
+#endif
+                std::cout << '\n';
+                if (mark) {
+                    ten = {};
+                }
             }
             std::cout << "mode,P,C,S,I,M,in,out,seed,warm,seconds,rate,sample,profile,D_window,D_final,sum,mix,"
                          "cpu_s,ns,min,max,push_n,push99,pop_n,pop99,e2e_n,e2e99,e2e999,allocation_ns,"
