@@ -1,0 +1,125 @@
+--- a/HazardPointers.hpp
++++ b/HazardPointers.hpp
+@@ -55,0 +56 @@
++            if (ithread < maxThreads) retiredList[ithread*CLPAD].reserve(maxThreads * maxHPs + 1);
+--- a/CacheRemap.hpp
++++ b/CacheRemap.hpp
+@@ -18 +18 @@
+-    constexpr inline size_t operator [](size_t i) const noexcept __attribute__((always_inline)) {
++    constexpr inline size_t operator [](size_t i) const noexcept {
+@@ -27 +27 @@
+-    constexpr inline size_t operator [](size_t i) const noexcept __attribute__((always_inline)) {
++    constexpr inline size_t operator [](size_t i) const noexcept {
+--- a/RQCell.hpp
++++ b/RQCell.hpp
+@@ -11 +11 @@
+-struct CRQCell<T, true> {
++struct alignas(128) CRQCell<T, true> {
+@@ -15 +15 @@
+-} __attribute__ ((aligned (128)));
++};
+@@ -18 +18 @@
+-struct CRQCell<T, false> {
++struct alignas(16) CRQCell<T, false> {
+@@ -21 +21 @@
+-} __attribute__ ((aligned (16)));
++};
+--- a/LinkedRingQueue.hpp
++++ b/LinkedRingQueue.hpp
+@@ -4 +4,5 @@
+-#include "x86AtomicOps.hpp"
++#include <cstdint>
++#include <vector>
++#ifdef DISABLE_HP
++#error "P08 requires hazard reclamation"
++#endif
+@@ -85 +89 @@
+-            newTail->enqueue(item, tid);
++            if (!newTail->enqueue(item, tid)) std::terminate();
+@@ -88,0 +93,3 @@
++#ifdef TASKORBIT_P08_TEST
++                TaskOrbit::P08::probe(4, 0, tid);
++#endif
+@@ -118,0 +126,2 @@
++                        auto lagging = lhead;
++                        tail.compare_exchange_strong(lagging, lnext);
+@@ -181 +190 @@
+-            return BIT_TEST_AND_SET63(&tail);
++            return !(tail.fetch_or(1ull << 63) & (1ull << 63));
+--- a/LPRQueue.hpp
++++ b/LPRQueue.hpp
+@@ -53,2 +53 @@
+-        using namespace std::string_literals;
+-        return "PRQueue"s + (padded_cells ? "/ca"s : ""s) + (cache_remap ? "/remap" : "");
++        return std::string("PRQueue") + (padded_cells ? "/ca" : "") + (cache_remap ? "/remap" : "");
+@@ -58,0 +58 @@
++        std::size_t failures = 0;
+@@ -65,0 +66,3 @@
++#ifdef TASKORBIT_P08_TEST
++            TaskOrbit::P08::probe(1, tailticket, tid);
++#endif
+@@ -75,0 +79,3 @@
++#ifdef TASKORBIT_P08_TEST
++                        TaskOrbit::P08::probe(2, tailticket, tid);
++#endif
+@@ -83,0 +90,4 @@
++            if (++failures == RING_SIZE) {
++                Base::closeSegment(tailticket, true);
++                return false;
++            }
+@@ -105,0 +116,3 @@
++#ifdef TASKORBIT_P08_TEST
++                TaskOrbit::P08::probe(3, headticket, tid);
++#endif
+@@ -109,0 +123 @@
++                if (cell.idx.load() != cell_idx) continue;
+--- a/FAAArrayQueue.hpp
++++ b/FAAArrayQueue.hpp
+@@ -92,2 +92,2 @@
+-        alignas(128) std::atomic<int>   deqidx;
+-        alignas(128) std::atomic<int>   enqidx;
++        alignas(128) std::atomic<std::uint64_t>   deqidx;
++        alignas(128) std::atomic<std::uint64_t>   enqidx;
+@@ -101 +101 @@
+-            std::memset(items, 0, sizeof(items));
++            // C++20 value-initializes every atomic pointer.
+@@ -125 +125,2 @@
+-    T* taken = (T*)new int();  // Muuuahahah !
++    T marker{};
++    T* const taken = &marker;
+@@ -152 +152,0 @@
+-        delete (int*)taken;
+@@ -157,2 +157 @@
+-        using namespace std::string_literals;
+-        return "FAAArrayQueue"s + (padded_cells ? "/ca"s : ""s) + (cache_remap ? "/remap" : "");
++        return std::string("FAAArrayQueue") + (padded_cells ? "/ca" : "") + (cache_remap ? "/remap" : "");
+@@ -164,2 +163,2 @@
+-        uint64_t t = std::min((uint64_t) RING_SIZE, (uint64_t) ltail->enqidx.load()) + ltail->startIndexOffset;
+-        uint64_t h = std::min((uint64_t) RING_SIZE, (uint64_t) lhead->deqidx.load()) + lhead->startIndexOffset;
++        uint64_t t = std::min(static_cast<std::uint64_t>(RING_SIZE), ltail->enqidx.load()) + ltail->startIndexOffset;
++        uint64_t h = std::min(static_cast<std::uint64_t>(RING_SIZE), lhead->deqidx.load()) + lhead->startIndexOffset;
+@@ -175 +174 @@
+-            const int idx = ltail->enqidx.fetch_add(1);
++            const auto idx = ltail->enqidx.fetch_add(1);
+@@ -181,0 +181,3 @@
++#ifdef TASKORBIT_P08_TEST
++                        TaskOrbit::P08::probe(4, 0, tid);
++#endif
+@@ -208 +210,6 @@
+-        if (lhead->deqidx.load() >= lhead->enqidx.load() && lhead->next.load() == nullptr)
++        const auto before = lhead->deqidx.load();
++#ifdef TASKORBIT_P08_TEST
++        TaskOrbit::P08::probe(5, before, tid);
++#endif
++        if (before >= lhead->enqidx.load() && lhead->next.load() == nullptr) {
++            hp.clearOne(kHpHead, tid);
+@@ -209,0 +217 @@
++        }
+@@ -213 +221 @@
+-            const int idx = lhead->deqidx.fetch_add(1);
++            const auto idx = lhead->deqidx.fetch_add(1);
+@@ -218,0 +227 @@
++                casTail(lhead, lnext);
+@@ -236 +245 @@
+-            int t = lhead->enqidx.load();
++            auto t = lhead->enqidx.load();

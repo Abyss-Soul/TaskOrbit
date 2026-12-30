@@ -1,0 +1,240 @@
+#include <gtest/gtest.h>
+#include "p08/Trial.hpp"
+#include <sstream>
+#include <sys/wait.h>
+
+namespace TaskOrbit::P08 {
+struct Replay {
+    ::LPRQueue<std::uint64_t, false, 2, false>* ring{};
+    ::FAAArrayQueue<std::uint64_t, false, 2, false>* array{};
+    std::uint64_t words[4]{11, 22, 33, 44};
+    unsigned cancel{}, links{}, scenario{}, snapshots{};
+    std::uint64_t* old{};
+};
+inline thread_local TaskOrbit::P08::Replay replay;
+
+void probe(unsigned step, std::uint64_t ticket, int id) {
+    auto& r = TaskOrbit::P08::replay;
+    if (step == 5 && r.array && id == 1 && r.scenario == 5) {
+        r.scenario = 0;
+        r.array->enqueue(&r.words[1], 2);
+        EXPECT_EQ(r.array->dequeue(3), &r.words[0]);
+    }
+    if (step == 4 && r.array && r.scenario == 4) {
+        ++r.links;
+        for (int i = 0; i < 3; ++i) EXPECT_EQ(r.array->dequeue(1), &r.words[i]);
+    }
+    if (!r.ring) return;
+    if (step == 4) ++r.links;
+    if (r.scenario == 1 && step == 1 && id == 0 && r.cancel < 2) {
+        ++r.cancel;
+        EXPECT_EQ(r.ring->dequeue(1), nullptr);
+    }
+    if (r.scenario == 2 && step == 2 && id == 0 && ticket == 0) {
+        r.old = r.ring->dequeue(1);
+    }
+    if (r.scenario == 2 && step == 3 && id == 1) {
+        if (ticket == 4) ++r.snapshots;
+        if (ticket == 0 && !r.cancel++) {
+            r.ring->enqueue(&r.words[1], 2);
+            EXPECT_EQ(r.ring->dequeue(3), &r.words[1]);
+            r.ring->enqueue(&r.words[2], 2);
+            EXPECT_EQ(r.ring->dequeue(3), &r.words[2]);
+            r.ring->enqueue(&r.words[3], 2);
+        }
+    }
+    if (r.scenario == 3 && step == 4 && id == 0) {
+        EXPECT_EQ(r.ring->dequeue(1), &r.words[0]);
+        EXPECT_EQ(r.ring->dequeue(1), &r.words[1]);
+        EXPECT_EQ(r.ring->dequeue(1), &r.words[2]);
+    }
+}
+}
+
+/// Replays cancellation below capacity, stale snapshots and a lagging tail.
+/// Single test thread simulates distinct participants. No arguments or result.
+TEST(P08, ProgressAndEpoch) {
+    for (unsigned scenario = 1; scenario <= 3; ++scenario) {
+        auto queue = std::make_unique<::LPRQueue<std::uint64_t, false, 2, false>>(4);
+        auto& r = TaskOrbit::P08::replay;
+        r = {};
+        r.ring = queue.get();
+        r.scenario = scenario;
+        queue->enqueue(&r.words[0], 0);
+        if (scenario == 1) {
+            EXPECT_EQ(r.cancel, 2u);
+            EXPECT_EQ(r.links, 1u);
+            EXPECT_EQ(queue->dequeue(1), &r.words[0]);
+        } else if (scenario == 2) {
+            EXPECT_EQ(r.snapshots, 1u);
+            EXPECT_EQ(r.old, &r.words[3]);
+            EXPECT_EQ(queue->dequeue(1), &r.words[0]);
+        } else {
+            queue->enqueue(&r.words[1], 0);
+            queue->enqueue(&r.words[2], 0);
+            EXPECT_EQ(r.links, 1u);
+        }
+        EXPECT_EQ(queue->dequeue(2), nullptr);
+        r.ring = nullptr;
+    }
+}
+
+/// Forces a lagging FAA tail and an overlapping nonempty queue observation.
+/// One test thread invokes distinct worker ids at exact steps. No inputs or result.
+TEST(P08, HeadBeforeTail) {
+    for (unsigned i : {4u, 5u}) {
+        auto q = std::make_unique<::FAAArrayQueue<std::uint64_t, false, 2, false>>(4);
+        auto& r = TaskOrbit::P08::replay;
+        r = {};
+        r.scenario = i;
+        r.array = q.get();
+        q->enqueue(&r.words[0], 0);
+        if (i == 4) {
+            q->enqueue(&r.words[1], 0);
+            q->enqueue(&r.words[2], 0);
+            EXPECT_EQ(r.links, 1u);
+        } else {
+            EXPECT_EQ(q->dequeue(1), &r.words[1]);
+        }
+        EXPECT_EQ(q->dequeue(0), nullptr);
+        r.array = nullptr;
+    }
+}
+
+/// Checks global quotas including partial final waves with idle workers.
+/// Private arithmetic, no arguments or return.
+TEST(P08, Quotas) {
+    for (auto n : {1u, 4u, 7u, 32u, 48u, 127u}) {
+        for (auto items : {8193u, 10000000u}) {
+            std::vector<unsigned> totals(n);
+            for (unsigned base = 0; base < items; base += 8192) {
+                const auto chunk = std::min(8192u, items - base);
+                for (unsigned i = 0; i < n; ++i) {
+                    const auto j = TaskOrbit::P08::slot(base, n, i);
+                    totals[i] += TaskOrbit::P08::offset(chunk, n, j + 1) -
+                                 TaskOrbit::P08::offset(chunk, n, j);
+                }
+            }
+            for (unsigned i = 0; i < n; ++i) EXPECT_EQ(totals[i], items / n + (i < items % n));
+        }
+    }
+}
+
+/// Checks valid extremes and invalid scenario arguments before creating threads.
+/// Independent immutable cases. No arguments or return value.
+TEST(P08, Options) {
+    const char* args[]{"test", "lprq", "wave", "127", "1", "10000000", "4294967295",
+                       "sample", "60", "300"};
+    EXPECT_EQ(TaskOrbit::P08::options(10, args).seed, UINT32_MAX);
+    EXPECT_THROW(TaskOrbit::P08::options(9, args), std::invalid_argument);
+    for (auto i : {1, 2, 3, 4, 5, 6, 7, 8, 9}) {
+        const auto saved = args[i];
+        args[i] = "bad";
+        EXPECT_THROW(TaskOrbit::P08::options(10, args), std::invalid_argument);
+        args[i] = saved;
+    }
+    args[4] = "2";
+    EXPECT_THROW(TaskOrbit::P08::options(10, args), std::invalid_argument);
+    args[3] = "1";
+    args[5] = "1";
+    EXPECT_THROW(TaskOrbit::P08::options(10, args), std::invalid_argument);
+    args[4] = "1";
+    args[8] = args[9] = args[6] = "0";
+    EXPECT_EQ(TaskOrbit::P08::options(10, args).items, 1u);
+}
+
+/// Checks remainder allocation, wrong-wave and duplicate IDs, and timestamp ties.
+/// Single coordinator. No arguments or return value.
+TEST(P08, Ledger) {
+    EXPECT_EQ(TaskOrbit::P08::offset(5, 3, 0), 0u);
+    EXPECT_EQ(TaskOrbit::P08::offset(5, 3, 1), 2u);
+    EXPECT_EQ(TaskOrbit::P08::offset(5, 3, 3), 5u);
+    EXPECT_EQ(TaskOrbit::P08::offset(1, 3, 2), 1u);
+    std::array<std::uint64_t, 4> data{1, 0, 3, 2};
+    EXPECT_TRUE(TaskOrbit::P08::exact(data, 0, 2));
+    EXPECT_FALSE(TaskOrbit::P08::exact(data, 0, 0));
+    EXPECT_FALSE(TaskOrbit::P08::exact({}, 0, 1));
+    EXPECT_FALSE(TaskOrbit::P08::exact(data, 2, 2));
+    EXPECT_TRUE(TaskOrbit::P08::exact(data, 2, 4));
+    data[2] = 2;
+    EXPECT_FALSE(TaskOrbit::P08::exact(data, 0, 4));
+    data[2] = UINT64_MAX;
+    EXPECT_FALSE(TaskOrbit::P08::exact(data, 0, 4));
+    const std::uint64_t a[]{1, 2, 3}, b[]{2, 4, 5};
+    EXPECT_EQ(TaskOrbit::P08::peak(a, b), 2);
+    EXPECT_EQ(TaskOrbit::P08::peak(b, a), 0);
+    EXPECT_EQ(TaskOrbit::P08::peak({}, {}), 0);
+}
+
+/// Checks sample thresholds and merged success, failure and all-call statistics.
+/// Private samples, no arguments or return value.
+TEST(P08, Tails) {
+    TaskOrbit::P08::Times a, b;
+    EXPECT_EQ(a.percentile(500), -1);
+    for (unsigned i = 0; i < 9999; ++i) a.record(5);
+    EXPECT_EQ(a.percentile(990), -1);
+    b.record(9);
+    a.merge(b);
+    EXPECT_EQ(a.percentile(990), 5);
+    EXPECT_EQ(a.maximum, 9u);
+    for (unsigned i = 10000; i < 99999; ++i) a.record(6);
+    EXPECT_EQ(a.percentile(999), -1);
+    a.record(8);
+    EXPECT_EQ(a.percentile(999), 6);
+    TaskOrbit::P08::Result result;
+    TaskOrbit::P08::Record r;
+    r.success.record(1);
+    r.failure.record(7);
+    r.digest.accept(1);
+    r.calls = 2;
+    result.add(r, true);
+    result.add(r, false);
+    result.ns = 42;
+    std::ostringstream out;
+    result.print(out);
+    EXPECT_NE(out.str().find("latency,pop,1,1,"), std::string::npos);
+    EXPECT_NE(out.str().find("latency,pressure,1,7,"), std::string::npos);
+    EXPECT_NE(out.str().find("latency,all,4,4,"), std::string::npos);
+}
+
+namespace TaskOrbit::P08 {
+/// Checks one adapter with concurrent peers, partial waves and native accounting.
+/// No parameters or return. Independent queues only. Test failures use GTest.
+template<class Queue>
+void checkRun() {
+    for (auto mode : {"clean", "sample", "audit"}) {
+        const TaskOrbit::P08::Options o{"test", std::string_view(mode) == "audit" ? "native" : "wave",
+                                        3, 2, 32769, 101, mode, 0, 0};
+        std::ostringstream out;
+        TaskOrbit::P08::measure<Queue>(o, out);
+        const auto text = out.str();
+        EXPECT_NE(text.find("total,32769,32769,"), std::string::npos);
+        EXPECT_EQ(text.find("peak,") != std::string::npos, o.mode == "audit");
+        EXPECT_EQ(text.find("latency,pop,0,") != std::string::npos, o.mode != "sample");
+    }
+}
+
+}
+
+/// Verifies all five backends with fresh workers, queues and scratch memory.
+/// Isolated process, no arguments or return value.
+TEST(P08, Backends) {
+    TaskOrbit::P08::checkRun<::LPRQueue<std::uint64_t, false, 1024, true>>();
+    TaskOrbit::P08::checkRun<::FAAArrayQueue<std::uint64_t, false, 1024, true>>();
+    TaskOrbit::P08::checkRun<TaskOrbit::P08::Orbit>();
+    TaskOrbit::P08::checkRun<TaskOrbit::P08::Mutex>();
+    TaskOrbit::P08::checkRun<TaskOrbit::P08::Direct>();
+}
+
+/// Checks command dispatch, independent calibration modes and rejected inputs.
+/// Requires the build directory as cwd and exclusive output. No inputs or result.
+TEST(P08, Commands) {
+    for (const auto* queue : {"control", "mutex", "orbit", "lprq", "faa"}) {
+        const auto command = std::string("./TaskOrbitP08 ") + queue + " wave 1 1 32768 3 sample 0 0";
+        EXPECT_EQ(std::system(command.c_str()), 0);
+    }
+    const auto code = std::system("./TaskOrbitP08 unknown native 1 1 10 0 clean 0 0");
+    ASSERT_NE(code, -1);
+    ASSERT_TRUE(WIFEXITED(code));
+    EXPECT_EQ(WEXITSTATUS(code), 2);
+}

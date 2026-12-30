@@ -88,3 +88,5 @@ target_link_libraries(TaskOrbitCommands PRIVATE GTest::gtest_main TaskOrbitTrace
 add_dependencies(TaskOrbitCommands TaskOrbitStress TaskOrbitStressTrace TaskOrbitBench TaskOrbitBenchTrace TaskOrbitPlot)
 add_test(NAME Commands COMMAND TaskOrbitCommands)
 set_tests_properties(Commands PROPERTIES TIMEOUT 180 WORKING_DIRECTORY "$<TARGET_FILE_DIR:TaskOrbitCommands>")
+
+include(cmake/P08.cmake)
