@@ -20,12 +20,15 @@ std::string fixture(bool native) {
                     << ns << "\nrun," << seed << ",10000000,10000000,11,12," << ns << ',' << r << ",0\n";
                 if (mode == "audit") csv << "peak,8193,8200\n";
                 if (queue != "control") csv << "growth,27,0\n";
+                const auto w = TaskOrbit::P08::timed(seed, 0, 10000000);
+                const auto c = TaskOrbit::P08::timed(seed, 1, 10000000);
                 for (std::string_view name : {"push", "pop", "pressure", "empty", "write_all", "read_all", "all"}) {
                     csv << "latency," << name;
                     if (mode != "sample" || name == "pressure" || name == "empty") {
                         csv << ",0,-1,-1,-1,-1,-1,-1,-1\n";
                     } else {
-                        csv << (name == "all" ? ",20000" : ",10000") << ",1,1,1,1,1,-1,1\n";
+                        const auto n = name == "all" ? w + c : (name == "push" || name == "write_all" ? w : c);
+                        csv << ',' << n << ",1,1,1,1,1,1,1\n";
                     }
                 }
                 csv << "total,10000000,10000000,10000000,10000000,0,0,11,12," << ns << ','
@@ -35,6 +38,32 @@ std::string fixture(bool native) {
     }
     return csv.str();
 }
+}
+
+namespace TaskOrbit::P08 {
+struct FailedFlush final : std::stringbuf {
+    /// Simulates a late write error. Exclusive buffer, no input. Returns failure.
+    int sync() override { return -1; }
+};
+}
+
+/// Checks sampling group edges, the short final block and a failed final flush.
+/// Private data and streams. No input or output.
+TEST(P08, MaskAndFlush) {
+    EXPECT_EQ(TaskOrbit::P08::timed(0, 0, 0), 0u);
+    EXPECT_EQ(TaskOrbit::P08::timed(0, 0, 1), 1u);
+    for (auto seed : {0u, UINT32_MAX}) {
+        EXPECT_EQ(TaskOrbit::P08::timed(seed, 127, 32), 1u);
+        EXPECT_EQ(TaskOrbit::P08::timed(seed, 127, 4064), 127u);
+        EXPECT_EQ(TaskOrbit::P08::timed(seed, 127, 4093), 128u);
+        EXPECT_EQ(TaskOrbit::P08::timed(seed, 127, 4093ull * 10000), 1280000u);
+    }
+    std::istringstream input(TaskOrbit::P08::fixture(false));
+    TaskOrbit::P08::FailedFlush buffer;
+    std::ostream output(&buffer);
+    TaskOrbit::P08::screen(input, output, 1, 0, 7);
+    EXPECT_TRUE(output.bad());
+    EXPECT_FALSE(buffer.str().empty());
 }
 
 /// Checks the two complete campaigns, unordered seeds, missing rows and invalid
@@ -72,10 +101,15 @@ TEST(P08, SampleBias) {
     const auto first = data.find("case,faa,wave,1,1,10000000,70810207,sample");
     ASSERT_NE(first, data.npos);
     auto text = data.substr(first, data.find("case,", first + 1) - first);
-    const std::pair<std::string_view, std::string_view> changes[]{
+    const auto w = TaskOrbit::P08::timed(70810207, 0, 10000000);
+    const auto c = TaskOrbit::P08::timed(70810207, 1, 10000000);
+    const auto reads = TaskOrbit::P08::timed(70810207, 1, 20000000);
+    const std::pair<std::string, std::string> changes[]{
         {"worker,1,10000000,10000000", "worker,1,10000000,20000000"},
-        {"empty,0,-1,-1,-1,-1,-1,-1,-1", "empty,30000,1,1,1,1,1,-1,1"},
-        {"read_all,10000", "read_all,40000"}, {"latency,all,20000", "latency,all,50000"},
+        {"pop," + std::to_string(c), "pop,100000"},
+        {"empty,0,-1,-1,-1,-1,-1,-1,-1", "empty," + std::to_string(reads - 100000) + ",1,1,1,1,1,1,1"},
+        {"read_all," + std::to_string(c), "read_all," + std::to_string(reads)},
+        {"latency,all," + std::to_string(w + c), "latency,all," + std::to_string(w + reads)},
         {"10000000,0,0,11,12", "20000000,0,10000000,11,12"}
     };
     for (const auto& [before, after] : changes) {
@@ -85,8 +119,8 @@ TEST(P08, SampleBias) {
     }
     std::istringstream in(text);
     const auto result = TaskOrbit::P08::observe(in);
-    EXPECT_DOUBLE_EQ(result.sampledReadSuccess, 0.25);
-    EXPECT_DOUBLE_EQ(result.otherReadSuccess, 9990000. / 19960000);
+    EXPECT_DOUBLE_EQ(result.sampledReadSuccess, 100000. / reads);
+    EXPECT_DOUBLE_EQ(result.otherReadSuccess, 9900000. / (20000000 - reads));
 }
 
 /// Rejects corrupt counters, duplicate seeds, missing samples and non-finite
@@ -98,7 +132,8 @@ TEST(P08, CorruptScreen) {
         {"case,control", "case,,control"}, {"warm,2000000000", "warm,-1"},
         {",0.2\n", ",0.2x\n"}, {",0.2\n", ",nan\n"}, {",0.2\n", ",0.4\n"},
         {"peak,8193,8200", "peak,8201,8200"}, {"growth,27,0", "growth,27,0,1"},
-        {"push,10000", "push,9999"}, {"latency,pop", "latency,push"},
+        {"push,3", "push,1"}, {",1,1,1,1,1,1,1\n", ",1,1,1,1,999,999,1\n"},
+        {",1,1,1,1,1,1,1\n", ",0.9,1,1,1,1,1,1\n"}, {"latency,pop", "latency,push"},
         {"10000000,0,0,11", "10000000,0,1,11"},
         {",1,1,10000000", ",65,1,10000000"}, {"worker,0", "worker,42949672960"}
     };
