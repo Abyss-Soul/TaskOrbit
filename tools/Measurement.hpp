@@ -301,6 +301,7 @@ struct Measurement {
     /// Sole controller. Set report for measured output. Returns true only after exact final digest checks.
     bool run(bool report) {
         running.store(samples.size());
+        std::vector<std::uint64_t> boundaries(args.seconds + 1);
         std::vector<std::jthread> threads;
         try {
             for (unsigned i = 0; i < samples.size(); ++i) {
@@ -311,7 +312,6 @@ struct Measurement {
             go.count_down();
             throw;
         }
-        std::vector<std::uint64_t> boundaries(args.seconds + 1);
         unsigned stalled = 0, previous = 0;
         ready.wait();
         cpuStart = std::clock();

@@ -42,6 +42,19 @@ void compete(TaskOrbit::LockFreeQueue& queue, std::barrier<>& gate, bool& won) {
     gate.arrive_and_wait();
 }
 
+/// Emulates a failed second worker launch and completes both remaining phases.
+/// Exclusive controller with one peer. No parameters or result. Checks registration release.
+TEST(S17, WithdrawMissingPeer) {
+    TaskOrbit::LockFreeQueue q(2, 1, 2, 2);
+    bool won = false;
+    std::barrier gate(2);
+    std::jthread worker(TaskOrbit::compete, std::ref(q), std::ref(gate), std::ref(won));
+    gate.arrive_and_drop();
+    worker.join();
+    EXPECT_TRUE(won);
+    EXPECT_TRUE(q.tryRegister());
+}
+
 /// Transfers one idle token by value to this thread for queue.
 /// Caller synchronizes handoff. No return value. Reports publication failure.
 void handoff(TaskOrbit::LockFreeQueue& queue, TaskOrbit::Participant token) {
@@ -60,9 +73,13 @@ TEST(S14, LifecycleS17) {
         bool a = false, b = false;
         std::barrier gate(2);
         std::jthread x(TaskOrbit::compete, std::ref(q), std::ref(gate), std::ref(a));
-        std::jthread y(TaskOrbit::compete, std::ref(q), std::ref(gate), std::ref(b));
+        try {
+            std::jthread y(TaskOrbit::compete, std::ref(q), std::ref(gate), std::ref(b));
+        } catch (...) {
+            gate.arrive_and_drop();
+            throw;
+        }
         x.join();
-        y.join();
         ASSERT_NE(a, b);
         auto second = q.tryRegister();
         ASSERT_TRUE(second);
