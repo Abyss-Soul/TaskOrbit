@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <cstdlib>
 #include "p08/Trial.hpp"
 #include "Model.hpp"
 #include <sstream>
@@ -10,9 +11,10 @@ inline TaskOrbit::P08::Script* script{};
 
 struct Script {
     bool stale{};
+    std::atomic<bool> failed{};
     bool stopped[4]{};
     unsigned next{1};
-    std::latch hit[5]{std::latch(1), std::latch(1), std::latch(1), std::latch(1), std::latch(1)};
+    std::atomic<bool> hit[5]{};
     std::atomic<bool> resume[4]{};
     std::jthread workers[3];
 
@@ -37,12 +39,24 @@ struct Script {
         resume[i].notify_all();
     }
 
+    /// Cancels a failed history. Any worker may release all current or future
+    /// peers. No arguments or result. Repeated calls are safe.
+    void cancel() noexcept {
+        failed.store(true);
+        for (auto& event : hit) {
+            event.store(true);
+            event.notify_all();
+        }
+        for (unsigned i = 0; i < 4; ++i) release(i);
+    }
+
     /// Suspends the first worker at index i until released by its peer.
     /// One writer per index. No result. Requires a live script and matching peer.
     void pause(unsigned i) {
         if (!stopped[i]) {
             stopped[i] = true;
-            hit[i].count_down();
+            hit[i].store(true);
+            hit[i].notify_all();
             resume[i].wait(false);
         }
     }
@@ -57,25 +71,30 @@ struct Script {
         } else if (step == 1 && ticket < 4 && id == static_cast<int>(ticket % 2)) {
             pause(ticket);
         } else if (step == 4 && id == 0) {
-            hit[4].count_down();
+            hit[4].store(true);
+            hit[4].notify_all();
         } else if (step == 3 && id == 2 && ticket == next && ticket <= 3) {
             ++next;
             release(ticket - 1);
-            hit[ticket + 1].wait();
+            hit[ticket + 1].wait(false);
         }
     }
 };
 
 /// Inserts value through an exclusive participant id on the shared two-slot queue.
-/// Concurrent with the scripted readers and writers. No return. Allocation may throw.
-void insert(::LPRQueue<std::uint64_t, false, 2, false>& queue, std::uint64_t* value, int id) {
+/// Requires the active script. No result. Cancels all peers on worker failure.
+void insert(::LPRQueue<std::uint64_t, false, 2, false>& queue, std::uint64_t* value, int id) try {
     queue.enqueue(value, id);
+} catch (...) {
+    TaskOrbit::P08::script->cancel();
 }
 
 /// Uses exclusive participant id to read queue and write the private result slot.
-/// Concurrent with scripted peers. No return. The caller joins before observing result.
-void remove(::LPRQueue<std::uint64_t, false, 2, false>& queue, std::uint64_t*& result, int id) {
+/// Requires the active script. No return. Cancels on failure. Read result after join.
+void remove(::LPRQueue<std::uint64_t, false, 2, false>& queue, std::uint64_t*& result, int id) try {
     result = queue.dequeue(id);
+} catch (...) {
+    TaskOrbit::P08::script->cancel();
 }
 
 struct Replay {
@@ -133,14 +152,15 @@ TEST(P08, BoundedClose) {
     std::uint64_t a = 1, b = 2;
     TaskOrbit::P08::Script schedule;
     schedule.workers[0] = std::jthread(TaskOrbit::P08::insert, std::ref(*q), &a, 0);
-    schedule.hit[0].wait();
+    schedule.hit[0].wait(false);
     schedule.workers[1] = std::jthread(TaskOrbit::P08::insert, std::ref(*q), &b, 1);
-    schedule.hit[1].wait();
+    schedule.hit[1].wait(false);
     EXPECT_EQ(q->dequeue(2), &a);
     schedule.release(3);
     schedule.workers[0].join();
     schedule.workers[1].join();
-    EXPECT_TRUE(schedule.hit[4].try_wait());
+    ASSERT_FALSE(schedule.failed.load());
+    EXPECT_TRUE(schedule.hit[4].load());
     EXPECT_EQ(q->dequeue(2), &b);
     EXPECT_EQ(q->dequeue(2), nullptr);
 }
@@ -155,22 +175,23 @@ TEST(P08, StaleReader) {
     TaskOrbit::P08::Script schedule;
     schedule.stale = true;
     schedule.workers[0] = std::jthread(TaskOrbit::P08::insert, std::ref(*q), words, 0);
-    schedule.hit[0].wait();
+    schedule.hit[0].wait(false);
     schedule.workers[1] = std::jthread(TaskOrbit::P08::remove, std::ref(*q), std::ref(old), 1);
-    schedule.hit[1].wait();
+    schedule.hit[1].wait(false);
     q->enqueue(&words[1], 2);
     EXPECT_EQ(q->dequeue(3), &words[1]);
     q->enqueue(&words[2], 2);
     EXPECT_EQ(q->dequeue(3), &words[2]);
     q->enqueue(&words[3], 2);
     schedule.workers[2] = std::jthread(TaskOrbit::P08::remove, std::ref(*q), std::ref(fresh), 3);
-    schedule.hit[2].wait();
+    schedule.hit[2].wait(false);
     schedule.release(1);
     schedule.workers[1].join();
     schedule.release(2);
     schedule.workers[2].join();
     schedule.release(0);
     schedule.workers[0].join();
+    ASSERT_FALSE(schedule.failed.load());
     EXPECT_EQ(old, nullptr);
     EXPECT_EQ(fresh, &words[3]);
     EXPECT_EQ(q->dequeue(1), &words[0]);
@@ -253,6 +274,14 @@ TEST(P08, Options) {
                        "sample", "60", "300"};
     EXPECT_EQ(TaskOrbit::P08::options(10, args).seed, UINT32_MAX);
     EXPECT_THROW(TaskOrbit::P08::options(9, args), std::invalid_argument);
+    EXPECT_THROW(TaskOrbit::P08::options(11, args), std::invalid_argument);
+    const char* high[]{"", "", "", "128", "128", "10000001", "4294967296", "", "61", "301"};
+    for (auto i : {3, 4, 5, 6, 8, 9}) {
+        const auto saved = args[i];
+        args[i] = high[i];
+        EXPECT_THROW(TaskOrbit::P08::options(10, args), std::invalid_argument);
+        args[i] = saved;
+    }
     for (auto i : {1, 2, 3, 4, 5, 6, 7, 8, 9}) {
         const auto saved = args[i];
         args[i] = "bad";
@@ -267,6 +296,14 @@ TEST(P08, Options) {
     args[4] = "1";
     args[8] = args[9] = args[6] = "0";
     EXPECT_EQ(TaskOrbit::P08::options(10, args).items, 1u);
+    args[2] = "native";
+    for (auto mode : {"audit", "clean", "sample"}) {
+        args[7] = mode;
+        const auto result = TaskOrbit::P08::options(10, args);
+        EXPECT_EQ(result.mode, mode);
+        EXPECT_EQ(result.pattern, "native");
+        EXPECT_EQ(result.seed, 0u);
+    }
 }
 
 /// Checks remainder allocation, wrong-wave and duplicate IDs, and timestamp ties.
@@ -307,6 +344,19 @@ TEST(P08, Tails) {
     EXPECT_EQ(a.percentile(999), -1);
     a.record(8);
     EXPECT_EQ(a.percentile(999), 6);
+    EXPECT_EQ(a.percentile(0), -1);
+    EXPECT_EQ(a.percentile(1001), -1);
+    EXPECT_EQ(a.percentile(1000), 9);
+    TaskOrbit::P08::Times bands;
+    for (unsigned i = 0; i < 100000; ++i) {
+        bands.record(i < 50000 ? 1 : i < 90000 ? 2 : i < 95000 ? 3 :
+                     i < 99000 ? 4 : i < 99900 ? 5 : 6);
+    }
+    EXPECT_EQ(bands.percentile(500), 1);
+    EXPECT_EQ(bands.percentile(900), 2);
+    EXPECT_EQ(bands.percentile(950), 3);
+    EXPECT_EQ(bands.percentile(990), 4);
+    EXPECT_EQ(bands.percentile(999), 5);
     TaskOrbit::P08::Result result;
     TaskOrbit::P08::Record r;
     r.success.record(1);
@@ -318,9 +368,15 @@ TEST(P08, Tails) {
     result.ns = 42;
     std::ostringstream out;
     result.print(out);
-    EXPECT_NE(out.str().find("latency,pop,1,1,"), std::string::npos);
-    EXPECT_NE(out.str().find("latency,pressure,1,7,"), std::string::npos);
-    EXPECT_NE(out.str().find("latency,all,4,4,"), std::string::npos);
+    EXPECT_EQ(out.str().substr(0, out.str().find("total,")),
+              "latency,push,1,1,1,1,1,-1,-1,1\n"
+              "latency,pop,1,1,1,1,1,-1,-1,1\n"
+              "latency,pressure,1,7,7,7,7,-1,-1,7\n"
+              "latency,empty,1,7,7,7,7,-1,-1,7\n"
+              "latency,write_all,2,4,1,7,7,-1,-1,7\n"
+              "latency,read_all,2,4,1,7,7,-1,-1,7\n"
+              "latency,all,4,4,1,7,7,-1,-1,7\n");
+    EXPECT_NE(out.str().find("total,1,1,2,2,1,1,"), std::string::npos);
 }
 
 namespace TaskOrbit::P08 {
@@ -340,6 +396,39 @@ void checkRun() {
     }
 }
 
+}
+
+namespace TaskOrbit::P08 {
+/// Fills both fixed-budget adapters, retries the refused item after draining,
+/// and checks FIFO through wrap or reuse. Private fixture. No arguments or result.
+template<class Queue>
+void fill() {
+    Queue q(2);
+    std::vector<std::uint64_t> data(TaskOrbit::P08::budget + 1);
+    auto* word = data.data();
+    EXPECT_FALSE(TaskOrbit::P08::transfer(q, false, word, 1));
+    EXPECT_EQ(word, nullptr);
+    for (auto& value : std::span(data).first(TaskOrbit::P08::budget)) {
+        word = &value;
+        ASSERT_TRUE(TaskOrbit::P08::transfer(q, true, word, 0));
+    }
+    word = &data.back();
+    EXPECT_FALSE(TaskOrbit::P08::transfer(q, true, word, 0));
+    EXPECT_EQ(word, &data.back());
+    for (unsigned i = 0; i < TaskOrbit::P08::budget; ++i) {
+        ASSERT_EQ(q.dequeue(1), &data[i]);
+    }
+    EXPECT_TRUE(TaskOrbit::P08::transfer(q, true, word, 0));
+    EXPECT_EQ(q.dequeue(1), &data.back());
+    EXPECT_EQ(q.dequeue(1), nullptr);
+}
+}
+
+/// Checks empty, capacity, rejection and retry with isolated adapters.
+/// No shared state, arguments or result.
+TEST(P08, Budget) {
+    TaskOrbit::P08::fill<TaskOrbit::P08::Orbit>();
+    TaskOrbit::P08::fill<TaskOrbit::P08::Mutex>();
 }
 
 /// Verifies all five backends with fresh workers, queues and scratch memory.
@@ -365,6 +454,21 @@ TEST(P08, Commands) {
     EXPECT_EQ(WEXITSTATUS(code), 2);
 }
 
+/// Simulates cancellation with a paused peer. The current script is exclusive.
+/// No arguments or result. Both current and future waits must be released.
+TEST(P08, Cancelled) {
+    TaskOrbit::P08::Script s;
+    s.workers[0] = std::jthread(&TaskOrbit::P08::Script::pause, &s, 0);
+    s.hit[0].wait(false);
+    s.cancel();
+    s.workers[0].join();
+    s.cancel();
+    s.pause(3);
+    EXPECT_TRUE(s.failed.load());
+    for (auto& event : s.hit) EXPECT_TRUE(event.load());
+    for (auto& gate : s.resume) EXPECT_TRUE(gate.load());
+}
+
 /// Exercises partial script startup with no second worker. One test owns the hook.
 /// No inputs or return. Scope exit must release and join the first producer.
 TEST(P08, MissingPeer) {
@@ -373,7 +477,7 @@ TEST(P08, MissingPeer) {
     {
         TaskOrbit::P08::Script s;
         s.workers[0] = std::jthread(TaskOrbit::P08::insert, std::ref(*q), &value, 0);
-        s.hit[0].wait();
+        s.hit[0].wait(false);
     }
     EXPECT_EQ(TaskOrbit::P08::script, nullptr);
     EXPECT_EQ(q->dequeue(1), &value);
@@ -382,7 +486,7 @@ TEST(P08, MissingPeer) {
 namespace TaskOrbit::P08 {
 /// Records two real operations for worker id after the common gate. Each writer
 /// publishes from its private pair in words. Uses queue and clock concurrently.
-/// Only this worker writes its slice of history. No result.
+/// Only this worker writes its history. No result. A zero finish records failure.
 template<class Queue>
 void tracePair(Queue& queue, std::barrier<>& gate, std::atomic<std::uint64_t>& clock,
                TaskOrbit::Operation* history, std::uint64_t* words, unsigned id, bool writer) {
@@ -392,8 +496,13 @@ void tracePair(Queue& queue, std::barrier<>& gate, std::atomic<std::uint64_t>& c
         auto& op = history[i];
         op.thread = id;
         op.start = ++clock;
-        if (writer) queue.enqueue(p, id);
-        else p = queue.dequeue(id);
+        try {
+            if (writer) queue.enqueue(p, id);
+            else p = queue.dequeue(id);
+        } catch (...) {
+            op.finish = 0;
+            return;
+        }
         op.finish = ++clock;
         op.action = writer ? TaskOrbit::Action::Push :
                     p ? TaskOrbit::Action::Pop : TaskOrbit::Action::Empty;
@@ -433,12 +542,15 @@ void histories() {
                     throw;
                 }
                 threads.clear();
+                for (const auto& op : history) {
+                    ASSERT_NE(op.finish, 0u) << "worker " << op.thread << " round " << round;
+                }
                 std::vector<std::uint64_t> drain;
                 while (const auto value = queue->dequeue(0)) {
                     drain.push_back(reinterpret_cast<std::uintptr_t>(value));
-                    ASSERT_LE(drain.size(), filled + 2 * p);
+                    if (drain.size() > filled + 2 * p) break;
                 }
-                if (!TaskOrbit::explains(history, initial, drain)) {
+                if (drain.size() > filled + 2 * p || !TaskOrbit::explains(history, initial, drain)) {
                     for (const auto& op : history) {
                         std::cerr << op.start << ',' << op.finish << ',' << op.thread << ','
                                   << static_cast<int>(op.action) << ',' << op.value << '\n';
