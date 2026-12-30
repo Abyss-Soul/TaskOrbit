@@ -1,15 +1,41 @@
 #include <gtest/gtest.h>
 #include "p08/Trial.hpp"
+#include "Model.hpp"
 #include <sstream>
 #include <sys/wait.h>
 
 namespace TaskOrbit::P08 {
+struct Script;
+inline TaskOrbit::P08::Script* script{};
+
 struct Script {
     bool stale{};
     bool stopped[4]{};
     unsigned next{1};
     std::latch hit[5]{std::latch(1), std::latch(1), std::latch(1), std::latch(1), std::latch(1)};
-    std::latch resume[4]{std::latch(1), std::latch(1), std::latch(1), std::latch(1)};
+    std::atomic<bool> resume[4]{};
+    std::jthread workers[3];
+
+    /// Installs a single test schedule before creating any workers.
+    /// Exclusive process, no arguments or result.
+    Script() { TaskOrbit::P08::script = this; }
+
+    /// Releases all pauses and joins existing workers even during partial setup.
+    /// Coordinator only after it ceases issuing requests. No inputs or result.
+    ~Script() {
+        for (unsigned i = 0; i < 4; ++i) release(i);
+        for (auto& worker : workers) {
+            if (worker.joinable()) worker.join();
+        }
+        TaskOrbit::P08::script = nullptr;
+    }
+
+    /// Releases pause i if present or future. Single controller per event.
+    /// Safe during worker execution. Idempotent, no result.
+    void release(unsigned i) {
+        resume[i].store(true);
+        resume[i].notify_all();
+    }
 
     /// Suspends the first worker at index i until released by its peer.
     /// One writer per index. No result. Requires a live script and matching peer.
@@ -17,7 +43,7 @@ struct Script {
         if (!stopped[i]) {
             stopped[i] = true;
             hit[i].count_down();
-            resume[i].wait();
+            resume[i].wait(false);
         }
     }
 
@@ -34,14 +60,11 @@ struct Script {
             hit[4].count_down();
         } else if (step == 3 && id == 2 && ticket == next && ticket <= 3) {
             ++next;
-            resume[ticket - 1].count_down();
+            release(ticket - 1);
             hit[ticket + 1].wait();
-            if (ticket == 3) resume[3].count_down();
         }
     }
 };
-
-inline TaskOrbit::P08::Script* script{};
 
 /// Inserts value through an exclusive participant id on the shared two-slot queue.
 /// Concurrent with the scripted readers and writers. No return. Allocation may throw.
@@ -109,15 +132,14 @@ TEST(P08, BoundedClose) {
     auto q = std::make_unique<::LPRQueue<std::uint64_t, false, 2, false>>(3);
     std::uint64_t a = 1, b = 2;
     TaskOrbit::P08::Script schedule;
-    TaskOrbit::P08::script = &schedule;
-    std::jthread first(TaskOrbit::P08::insert, std::ref(*q), &a, 0);
+    schedule.workers[0] = std::jthread(TaskOrbit::P08::insert, std::ref(*q), &a, 0);
     schedule.hit[0].wait();
-    std::jthread second(TaskOrbit::P08::insert, std::ref(*q), &b, 1);
+    schedule.workers[1] = std::jthread(TaskOrbit::P08::insert, std::ref(*q), &b, 1);
     schedule.hit[1].wait();
     EXPECT_EQ(q->dequeue(2), &a);
-    first.join();
-    second.join();
-    TaskOrbit::P08::script = nullptr;
+    schedule.release(3);
+    schedule.workers[0].join();
+    schedule.workers[1].join();
     EXPECT_TRUE(schedule.hit[4].try_wait());
     EXPECT_EQ(q->dequeue(2), &b);
     EXPECT_EQ(q->dequeue(2), nullptr);
@@ -132,25 +154,23 @@ TEST(P08, StaleReader) {
     std::uint64_t* fresh = nullptr;
     TaskOrbit::P08::Script schedule;
     schedule.stale = true;
-    TaskOrbit::P08::script = &schedule;
-    std::jthread writer(TaskOrbit::P08::insert, std::ref(*q), words, 0);
+    schedule.workers[0] = std::jthread(TaskOrbit::P08::insert, std::ref(*q), words, 0);
     schedule.hit[0].wait();
-    std::jthread late(TaskOrbit::P08::remove, std::ref(*q), std::ref(old), 1);
+    schedule.workers[1] = std::jthread(TaskOrbit::P08::remove, std::ref(*q), std::ref(old), 1);
     schedule.hit[1].wait();
     q->enqueue(&words[1], 2);
     EXPECT_EQ(q->dequeue(3), &words[1]);
     q->enqueue(&words[2], 2);
     EXPECT_EQ(q->dequeue(3), &words[2]);
     q->enqueue(&words[3], 2);
-    std::jthread reader(TaskOrbit::P08::remove, std::ref(*q), std::ref(fresh), 3);
+    schedule.workers[2] = std::jthread(TaskOrbit::P08::remove, std::ref(*q), std::ref(fresh), 3);
     schedule.hit[2].wait();
-    schedule.resume[1].count_down();
-    late.join();
-    schedule.resume[2].count_down();
-    reader.join();
-    schedule.resume[0].count_down();
-    writer.join();
-    TaskOrbit::P08::script = nullptr;
+    schedule.release(1);
+    schedule.workers[1].join();
+    schedule.release(2);
+    schedule.workers[2].join();
+    schedule.release(0);
+    schedule.workers[0].join();
     EXPECT_EQ(old, nullptr);
     EXPECT_EQ(fresh, &words[3]);
     EXPECT_EQ(q->dequeue(1), &words[0]);
@@ -343,4 +363,104 @@ TEST(P08, Commands) {
     ASSERT_NE(code, -1);
     ASSERT_TRUE(WIFEXITED(code));
     EXPECT_EQ(WEXITSTATUS(code), 2);
+}
+
+/// Exercises partial script startup with no second worker. One test owns the hook.
+/// No inputs or return. Scope exit must release and join the first producer.
+TEST(P08, MissingPeer) {
+    auto q = std::make_unique<::LPRQueue<std::uint64_t, false, 2, false>>(3);
+    std::uint64_t value = 42;
+    {
+        TaskOrbit::P08::Script s;
+        s.workers[0] = std::jthread(TaskOrbit::P08::insert, std::ref(*q), &value, 0);
+        s.hit[0].wait();
+    }
+    EXPECT_EQ(TaskOrbit::P08::script, nullptr);
+    EXPECT_EQ(q->dequeue(1), &value);
+}
+
+namespace TaskOrbit::P08 {
+/// Records two real operations for worker id after the common gate. Each writer
+/// publishes from its private pair in words. Uses queue and clock concurrently.
+/// Only this worker writes its slice of history. No result.
+template<class Queue>
+void tracePair(Queue& queue, std::barrier<>& gate, std::atomic<std::uint64_t>& clock,
+               TaskOrbit::Operation* history, std::uint64_t* words, unsigned id, bool writer) {
+    gate.arrive_and_wait();
+    for (unsigned i = 0; i < 2; ++i) {
+        auto* p = words + i;
+        auto& op = history[i];
+        op.thread = id;
+        op.start = ++clock;
+        if (writer) queue.enqueue(p, id);
+        else p = queue.dequeue(id);
+        op.finish = ++clock;
+        op.action = writer ? TaskOrbit::Action::Push :
+                    p ? TaskOrbit::Action::Pop : TaskOrbit::Action::Empty;
+        op.value = reinterpret_cast<std::uintptr_t>(p);
+    }
+}
+
+/// Validates 4000 concurrent histories against the independent sequential oracle.
+/// Exclusive fixture. No parameters or return. Reports the first inconsistent trace.
+template<class Queue>
+void histories() {
+    for (unsigned p : {1u, 2u}) {
+        for (unsigned c : {1u, 2u}) {
+            const auto count = p + c;
+            for (unsigned round = 0; round < 1000; ++round) {
+                std::array<std::uint64_t, 13> words{};
+                auto queue = std::make_unique<Queue>(count);
+                std::deque<std::uint64_t> initial;
+                const auto filled = std::array{0u, 1u, 4u, 5u}[round % 4];
+                for (unsigned i = 0; i < filled; ++i) {
+                    initial.push_back(reinterpret_cast<std::uintptr_t>(&words[i]));
+                    queue->enqueue(&words[i], 0);
+                }
+                std::vector<TaskOrbit::Operation> history(2 * count);
+                std::atomic<std::uint64_t> clock{};
+                std::barrier gate(count);
+                std::vector<std::jthread> threads;
+                threads.reserve(count);
+                try {
+                    for (unsigned id = 0; id < count; ++id) {
+                        threads.emplace_back(TaskOrbit::P08::tracePair<Queue>, std::ref(*queue),
+                            std::ref(gate), std::ref(clock), history.data() + 2 * id,
+                            words.data() + 5 + 2 * id, id, id < p);
+                    }
+                } catch (...) {
+                    for (auto i = threads.size(); i < count; ++i) gate.arrive_and_drop();
+                    throw;
+                }
+                threads.clear();
+                std::vector<std::uint64_t> drain;
+                while (const auto value = queue->dequeue(0)) {
+                    drain.push_back(reinterpret_cast<std::uintptr_t>(value));
+                    ASSERT_LE(drain.size(), filled + 2 * p);
+                }
+                if (!TaskOrbit::explains(history, initial, drain)) {
+                    for (const auto& op : history) {
+                        std::cerr << op.start << ',' << op.finish << ',' << op.thread << ','
+                                  << static_cast<int>(op.action) << ',' << op.value << '\n';
+                    }
+                    FAIL() << p << "P " << c << "C round " << round
+                           << " initial " << ::testing::PrintToString(initial)
+                           << " drain " << ::testing::PrintToString(drain);
+                }
+            }
+        }
+    }
+}
+}
+
+/// Checks LPRQ with four-cell segments, including a nonempty second segment.
+/// Isolated process. No arguments or result.
+TEST(P08, LprqHistories) {
+    TaskOrbit::P08::histories<::LPRQueue<std::uint64_t, false, 4, true>>();
+}
+
+/// Checks FAAArrayQueue under the identical history model and segment size.
+/// Isolated process. No arguments or result.
+TEST(P08, FaaHistories) {
+    TaskOrbit::P08::histories<::FAAArrayQueue<std::uint64_t, false, 4, true>>();
 }
