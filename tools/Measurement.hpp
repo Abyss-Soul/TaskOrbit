@@ -1,0 +1,336 @@
+#pragma once
+
+#include "Metrics.hpp"
+#include <TaskOrbit/LockFreeQueue.hpp>
+#include <atomic>
+#include <ctime>
+#include <iomanip>
+#include <iostream>
+#include <latch>
+#include <mutex>
+#include <random>
+#include <thread>
+
+namespace TaskOrbit {
+struct Parameters {
+    std::string_view mode;
+    unsigned producers, consumers, capacity, initial, limit, input, output, seed,
+             warm, seconds, rate, sample;
+    std::string_view profile;
+};
+
+struct Window {
+    std::uint64_t pushed{}, popped{}, writes{}, reads{}, empty{}, pressure{}, partial{}, affected{};
+    TaskOrbit::Histogram latency;
+
+    /// Merges immutable source statistics into an exclusive window after joins.
+    /// No return value.
+    void merge(const TaskOrbit::Window& source) {
+        pushed += source.pushed;
+        popped += source.popped;
+        writes += source.writes;
+        reads += source.reads;
+        empty += source.empty;
+        pressure += source.pressure;
+        partial += source.partial;
+        affected += source.affected;
+        latency.add(source.latency);
+    }
+};
+
+struct Sample {
+    TaskOrbit::Digest in, out;
+    TaskOrbit::Histogram push, pop;
+    std::vector<TaskOrbit::Window> windows;
+    std::uint64_t firstAfter{};
+};
+
+struct Control {
+    std::mutex mutex;
+    std::vector<std::uint64_t> data;
+    std::size_t head{}, used{};
+
+    /// Transfers count words from or to buffer according to write under a mutex.
+    /// Concurrent, can block on the mutex. Returns the accepted prefix length.
+    std::size_t transfer(bool write, std::uint64_t* buffer, std::size_t count) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto n = std::min(count, write ? data.size() - used : used);
+        for (std::size_t j = 0; j < n; ++j) {
+            if (write) {
+                data[(head + used++) % data.size()] = buffer[j];
+            } else {
+                buffer[j] = data[head];
+                head = (head + 1) % data.size();
+                --used;
+            }
+        }
+        return n;
+    }
+};
+
+struct Measurement {
+    TaskOrbit::Parameters args;
+    TaskOrbit::Plan plan;
+    std::optional<TaskOrbit::LockFreeQueue> queue;
+    TaskOrbit::Control reference;
+    std::vector<TaskOrbit::Sample> samples;
+    std::latch ready, go{1};
+    std::atomic<unsigned> phase{}, pending, running{};
+    std::atomic<bool> reserved{};
+    std::atomic<bool> stop{}, failed{};
+    std::uint64_t start{}, key, reserveStart{}, reserveEnd{}, allocationTime{}, cpuStart{};
+    unsigned prepared{};
+
+    /// Preallocates a private measurement for validated parameters p.
+    /// Exclusive setup. No return value. May throw on allocation or bad dimensions.
+    explicit Measurement(TaskOrbit::Parameters p)
+        : args(p), plan(p.seconds, p.rate, p.profile),
+          samples(p.producers + p.consumers), ready(samples.size()), pending(p.producers),
+          key(TaskOrbit::mix(p.seed)) {
+        const auto begin = TaskOrbit::now();
+        if (p.mode == "mutex") {
+            reference.data.resize(std::size_t(p.capacity) * p.initial);
+        } else if (p.mode != "control") {
+            queue.emplace(p.capacity, samples.size(), p.limit, p.initial);
+        }
+        allocationTime = TaskOrbit::now() - begin;
+        for (auto& s : samples) {
+            s.windows.resize(p.seconds + 1);
+        }
+    }
+
+    /// Sends or receives a prefix of n mutable words using worker-private token.
+    /// Distinct tokens required. Returns completed length. Mutex mode may block.
+    std::size_t transfer(TaskOrbit::Participant* token, bool write, std::uint64_t* words,
+                         std::size_t n) {
+        if (!token) {
+            return args.mode == "control" ? n : reference.transfer(write, words, n);
+        }
+        TaskOrbit::Batch result{};
+        if (args.mode == "single" || args.mode == "pair") {
+            const auto status = write ? queue->tryPush(*token, words[0]) : queue->tryPop(*token, words[0]);
+            result = {status == TaskOrbit::Status::Ok ? 1u : 0u, status};
+        } else {
+            result = write ? queue->tryPushBulk(*token, {words, n}) :
+                             queue->tryPopBulk(*token, {words, n});
+        }
+        if (result.count > n || result.status != (result.count == n ? TaskOrbit::Status::Ok :
+            (write ? TaskOrbit::Status::NoSegment : TaskOrbit::Status::Empty))) {
+            failed.store(true);
+            return 0;
+        }
+        return result.count;
+    }
+
+    /// Runs worker id from a common start with private token, buffers and ledgers.
+    /// Waits for go. No return value. Marks invalid measurements on delivery errors.
+    void work(unsigned id) {
+        auto token = queue ? queue->tryRegister() : std::optional<TaskOrbit::Participant>{};
+        auto& s = samples[id];
+        const bool writer = id < args.producers;
+        const bool paired = args.mode == "control" || args.mode == "pair";
+        std::array<std::uint64_t, 256> words{};
+        std::array<bool, 4096> probes{};
+        std::minstd_rand random(args.seed + id);
+        for (auto& bit : probes) {
+            bit = args.sample && random() % args.sample == 0;
+        }
+        if (queue && !token) {
+            failed.store(true);
+        }
+        ready.count_down();
+        go.wait();
+        std::uint64_t next = id + 1, lastBlocked = 0, attempts = 0;
+        while (!failed.load() && !stop.load()) {
+            const auto tick = phase.load();
+            std::uint64_t n = writer ? args.input : args.output;
+            if (writer && args.rate) {
+                if (next > plan.cumulative.back()) {
+                    break;
+                }
+                const auto available = plan.due(TaskOrbit::now() - start);
+                if (next > available) {
+                    continue;
+                }
+                n = std::min(n, 1 + (available - next) / args.producers);
+            } else if (writer && tick >= args.seconds) {
+                break;
+            }
+            if (writer) {
+                for (unsigned j = 0; j < n; ++j) {
+                    words[j] = (next + j * args.producers) ^ key;
+                }
+            }
+            const bool probe = probes[attempts++ % probes.size()];
+            const auto begin = probe ? TaskOrbit::now() : 0;
+            const auto count = transfer(token ? &*token : nullptr, writer, words.data(), n);
+            const bool timed = args.rate || probe || args.initial != args.limit;
+            const auto finish = timed ? TaskOrbit::now() - start : 0;
+            const auto slot = timed ? std::min<std::uint64_t>(args.seconds, finish / 1000000000)
+                                    : phase.load();
+            auto& w = s.windows[slot];
+            if (probe && slot < args.seconds) {
+                (writer ? s.push : s.pop).record(finish + start - begin);
+            }
+            w.partial += count && count < n;
+            if (writer) {
+                ++w.writes;
+                w.pushed += count;
+                if (args.initial != args.limit && !s.firstAfter && count &&
+                    reserved.load() && finish >= reserveEnd) {
+                    s.firstAfter = finish;
+                }
+                for (unsigned i = 0; i < count; ++i) {
+                    s.in.accept(words[i]);
+                }
+                next += count * args.producers;
+                if (count < n) {
+                    ++w.pressure;
+                    w.affected += next != lastBlocked;
+                    lastBlocked = next;
+                }
+                if (!paired) {
+                    continue;
+                }
+                if (args.mode == "pair" && count && transfer(&*token, false, words.data(), 1) != 1) {
+                    failed.store(true);
+                    break;
+                }
+            }
+            ++w.reads;
+            w.popped += count;
+            w.empty += !writer && count < n;
+            for (unsigned i = 0; i < count; ++i) {
+                s.out.accept(words[i]);
+                if (args.rate && probes[((words[i] ^ key) + id) % probes.size()]) {
+                    const auto scheduled = plan.arrival(words[i] ^ key);
+                    if (!scheduled || scheduled > finish) {
+                        failed.store(true);
+                        break;
+                    }
+                    w.latency.record(finish - scheduled);
+                }
+            }
+            if (!writer && !count && !pending.load()) {
+                // Recheck after observing all producers done, since the first empty may predate them.
+                if (transfer(token ? &*token : nullptr, false, words.data(), 1) == 0) {
+                    break;
+                }
+                s.out.accept(words[0]);
+                ++w.popped;
+                ++w.reads;
+            }
+        }
+        if (writer) {
+            pending.fetch_sub(1);
+        }
+        running.fetch_sub(1);
+    }
+
+    /// Starts and joins workers, adding segments once at midpoint if requested.
+    /// Sole controller. Set report for measured output. Returns true only after exact final digest checks.
+    bool run(bool report) {
+        running.store(samples.size());
+        std::vector<std::jthread> threads;
+        try {
+            for (unsigned i = 0; i < samples.size(); ++i) {
+                threads.emplace_back(&TaskOrbit::Measurement::work, this, i);
+            }
+        } catch (...) {
+            failed.store(true);
+            go.count_down();
+            throw;
+        }
+        ready.wait();
+        cpuStart = std::clock();
+        start = TaskOrbit::now();
+        go.count_down();
+        for (unsigned i = 1; i <= args.seconds; ++i) {
+            const auto target = start + i * 1000000000ull;
+            const auto now = TaskOrbit::now();
+            if (target > now) {
+                std::this_thread::sleep_for(std::chrono::nanoseconds(target - now));
+            }
+            phase.store(i);
+            if (i == args.seconds / 2 && args.initial < args.limit) {
+                reserveStart = TaskOrbit::now() - start;
+                const auto result = queue->reserveSegments(args.limit);
+                reserveEnd = TaskOrbit::now() - start;
+                prepared = result.ready;
+                reserved.store(true);
+                if (result.status != TaskOrbit::Status::Ok) {
+                    failed.store(true);
+                }
+            }
+            if (failed.load()) {
+                break;
+            }
+        }
+        while (running.load() && !failed.load()) {
+            if (TaskOrbit::now() - start > (args.seconds + 120ull) * 1000000000) {
+                stop.store(true);
+                failed.store(true);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        threads.clear();
+        const auto elapsed = TaskOrbit::now() - start;
+        const double cpu = double(std::clock() - cpuStart) / CLOCKS_PER_SEC;
+        std::vector<TaskOrbit::Window> windows(args.seconds + 1);
+        TaskOrbit::Histogram push, pop;
+        TaskOrbit::Digest sent, got;
+        std::uint64_t first = UINT64_MAX, minimum = UINT64_MAX, maximum = 0;
+        for (const auto& s : samples) {
+            sent.add(s.in);
+            got.add(s.out);
+            push.add(s.push);
+            pop.add(s.pop);
+            const auto delivered = std::max(s.in.count, s.out.count);
+            minimum = std::min(minimum, delivered);
+            maximum = std::max(maximum, delivered);
+            if (s.firstAfter) {
+                first = std::min(first, s.firstAfter);
+            }
+            for (unsigned i = 0; i <= args.seconds; ++i) {
+                windows[i].merge(s.windows[i]);
+            }
+        }
+        const bool valid = !failed.load() && sent == got && sent.count &&
+            (!args.rate || sent.count == plan.cumulative.back()) &&
+            elapsed <= (args.seconds + 120ull) * 1000000000;
+        if (report || !valid) {
+            std::cout << "second,A,E,D,write_calls,read_calls,empty,pressure,partial,affected,samples,p99_ns,p999_ns\n";
+            TaskOrbit::Window total;
+            std::uint64_t actual = 0;
+            TaskOrbit::Histogram measured;
+            for (unsigned i = 0; i <= args.seconds; ++i) {
+                const auto& w = windows[i];
+                if (i == args.seconds) {
+                    actual = total.popped;
+                    measured = total.latency;
+                }
+                total.merge(w);
+                std::cout << i + 1 << ',' << (args.rate ? plan.cumulative[std::min(i + 1, args.seconds)]
+                    : total.pushed) << ',' << total.pushed << ',' << total.popped << ',' << w.writes
+                    << ',' << w.reads << ',' << w.empty << ',' << w.pressure << ',' << w.partial
+                    << ',' << w.affected << ',' << w.latency.count << ',' << w.latency.quantile(990)
+                    << ',' << w.latency.quantile(999) << '\n';
+            }
+            std::cout << "mode,P,C,S,I,M,in,out,seed,warm,seconds,rate,sample,profile,D_window,D_final,sum,mix,"
+                         "cpu_s,ns,min,max,push_n,push99,pop_n,pop99,e2e_n,e2e99,e2e999,allocation_ns,"
+                         "reserve_start,reserve_end,ready,first_after,valid\n"
+                      << args.mode << ',' << args.producers << ',' << args.consumers << ',' << args.capacity
+                      << ',' << args.initial << ',' << args.limit << ',' << args.input << ',' << args.output
+                      << ',' << args.seed << ',' << args.warm << ',' << args.seconds << ',' << args.rate
+                      << ',' << args.sample << ',' << args.profile << ',' << actual << ',' << got.count
+                      << ',' << got.sum << ',' << got.mixed << ',' << cpu << ',' << elapsed << ',' << minimum
+                      << ',' << maximum << ',' << push.count << ',' << push.quantile(990) << ',' << pop.count
+                      << ',' << pop.quantile(990) << ',' << measured.count << ',' << measured.quantile(990)
+                      << ',' << measured.quantile(999) << ',' << allocationTime << ',' << reserveStart
+                      << ',' << reserveEnd << ',' << (prepared ? prepared : args.initial) << ','
+                      << (first == UINT64_MAX ? 0 : first) << ',' << valid << '\n';
+        }
+        return valid;
+    }
+};
+}

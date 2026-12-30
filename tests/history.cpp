@@ -54,10 +54,17 @@ TEST(Model, Natural) {
                 std::barrier gate(threads);
                 std::atomic<std::uint64_t> clock{};
                 std::vector<std::jthread> workers;
-                for (unsigned i = 0; i < threads; ++i) {
-                    calls[i].values = {i * 2u, i * 2u + 1};
-                    workers.emplace_back(TaskOrbit::invoke, std::ref(q), std::ref(gate),
-                        std::ref(clock), std::ref(calls[i]), i, producers, ((round / 4 + i) & 1) != 0);
+                try {
+                    for (unsigned i = 0; i < threads; ++i) {
+                        calls[i].values = {i * 2u, i * 2u + 1};
+                        workers.emplace_back(TaskOrbit::invoke, std::ref(q), std::ref(gate),
+                            std::ref(clock), std::ref(calls[i]), i, producers, ((round / 4 + i) & 1) != 0);
+                    }
+                } catch (...) {
+                    for (auto i = workers.size(); i < threads; ++i) {
+                        gate.arrive_and_drop();
+                    }
+                    throw;
                 }
                 workers.clear();
                 std::vector<TaskOrbit::Operation> history;

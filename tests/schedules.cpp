@@ -139,6 +139,18 @@ struct Pause {
         }
     }
 
+    /// Releases the first gate and waits for next on the same borrowed worker.
+    /// Controller only. No return value. Throws after joining on a missed event.
+    void step(TaskOrbit::Detail::Event next) {
+        event = next;
+        filter = TaskOrbit::Detail::none;
+        resume.release();
+        if (!hit.try_acquire_for(std::chrono::seconds(5))) {
+            finish();
+            throw std::runtime_error("missed second event");
+        }
+    }
+
     /// Resumes and joins the worker once, even on assertion failure.
     /// Controller only. No parameters or return value.
     void finish() {
@@ -557,5 +569,127 @@ TEST(S17, Progress) {
             ASSERT_FALSE(::testing::Test::HasFailure());
         }
     }
+}
+
+/// Forces a held writer to observe B after another thread publishes the final item.
+/// Distinct tokens. No parameters or result. Checks return and retry through END.
+TEST(S12, LateWriter) {
+    TaskOrbit::LockFreeQueue q(2, 2, 2, 2);
+    TaskOrbit::Detail::Inspect::limit(q, 6);
+    auto t = q.tryRegister();
+    TaskOrbit::push(q, *t, 0);
+    TaskOrbit::pop(q, *t, 0);
+    TaskOrbit::Pause late(q, 'w', TaskOrbit::Detail::Event::Publish, 2);
+    TaskOrbit::push(q, *t, 1);
+    late.finish();
+    EXPECT_EQ(late.events[static_cast<unsigned>(TaskOrbit::Detail::Event::Returned)], 1u);
+    TaskOrbit::pop(q, *t, 1);
+    TaskOrbit::pop(q, *t, 2);
+    TaskOrbit::Detail::Inspect::check(q);
+}
+
+/// Contends for the third segment while the sole manager is stopped just after ready.
+/// No parameters or return value. Checks the private candidate cannot be double lent.
+TEST(S16, TwoWriters) {
+    TaskOrbit::LockFreeQueue q(4, 3, 5, 2);
+    auto t = q.tryRegister();
+    TaskOrbit::Pause manager(q, 'm', TaskOrbit::Detail::Event::Ready);
+    for (unsigned i = 0; i < 8; ++i) {
+        TaskOrbit::push(q, *t, i);
+    }
+    TaskOrbit::Pause candidate(q, 'w', TaskOrbit::Detail::Event::Prepared, 8);
+    EXPECT_EQ(q.tryPush(*t, 9), TaskOrbit::Status::NoSegment);
+    candidate.finish();
+    TaskOrbit::push(q, *t, 9);
+    manager.finish();
+    EXPECT_EQ(manager.count, 3u);
+    for (unsigned i = 0; i < 10; ++i) {
+        TaskOrbit::pop(q, *t, i);
+    }
+    TaskOrbit::Detail::Inspect::check(q);
+}
+
+/// Performs 32 verified deliveries via exclusive token on shared queue q after drain.
+/// No return value. Reports non-progress or a changed payload.
+void progress(TaskOrbit::LockFreeQueue& q, TaskOrbit::Participant& token) {
+    std::uint64_t out{};
+    while (q.tryPop(token, out) == TaskOrbit::Status::Ok) {
+    }
+    for (unsigned i = 0; i < 32; ++i) {
+        TaskOrbit::push(q, token, 1000 + i);
+        TaskOrbit::pop(q, token, 1000 + i);
+    }
+}
+
+/// Forces otherwise transient helping, losing CAS, rollback and protected scans.
+/// Distinct workers stop on real events. No parameters or return. Reports any missed gate.
+TEST(S17, Contention) {
+    for (int i = 0; i < 100; ++i) {
+        TaskOrbit::LockFreeQueue q(4, 3, 6, 6);
+        auto t = q.tryRegister();
+        {
+            TaskOrbit::Pause published(q, 'w', TaskOrbit::Detail::Event::Published);
+            TaskOrbit::Pause helper(q, 'w', TaskOrbit::Detail::Event::Help);
+            TaskOrbit::progress(q, *t);
+        }
+        TaskOrbit::progress(q, *t);
+        {
+            TaskOrbit::Pause writer(q, 'w', TaskOrbit::Detail::Event::Publish);
+            TaskOrbit::push(q, *t, 0);
+            writer.step(TaskOrbit::Detail::Event::Retry);
+            TaskOrbit::progress(q, *t);
+        }
+        TaskOrbit::progress(q, *t);
+        TaskOrbit::Pause reader(q, 'r', TaskOrbit::Detail::Event::Verified);
+        for (int j = 0; j < 4; ++j) {
+            TaskOrbit::push(q, *t, j);
+        }
+        {
+            TaskOrbit::Pause candidate(q, 'w', TaskOrbit::Detail::Event::Prepared);
+            TaskOrbit::push(q, *t, 4);
+            candidate.step(TaskOrbit::Detail::Event::Rollback);
+            TaskOrbit::progress(q, *t);
+        }
+        for (int j = 0; j < 3; ++j) {
+            TaskOrbit::push(q, *t, j);
+        }
+        TaskOrbit::Pause scan(q, 'w', TaskOrbit::Detail::Event::Blocked);
+        TaskOrbit::progress(q, *t);
+        scan.finish();
+        reader.finish();
+        TaskOrbit::Detail::Inspect::check(q);
+        ASSERT_FALSE(::testing::Test::HasFailure());
+    }
+}
+
+/// Checks 1000 forced links with two prepared writers and an active controller.
+/// Each worker owns its token. No parameters or return. Checks the winner and loser ledger.
+TEST(Growth, Forced) {
+    TaskOrbit::LockFreeQueue q(8, 3, 5, 5);
+    auto t = q.tryRegister();
+    std::uint64_t links = 0, rollbacks = 0, reuse = 0;
+    for (unsigned k = 0; k < 1000; ++k) {
+        for (unsigned j = 0; j < 8; ++j) {
+            TaskOrbit::push(q, *t, j);
+        }
+        TaskOrbit::Pause a(q, 'w', TaskOrbit::Detail::Event::Prepared, 8);
+        TaskOrbit::Pause b(q, 'w', TaskOrbit::Detail::Event::Prepared, 9);
+        a.finish();
+        b.finish();
+        for (auto* p : {&a, &b}) {
+            links += p->events[static_cast<unsigned>(TaskOrbit::Detail::Event::Linked)];
+            rollbacks += p->events[static_cast<unsigned>(TaskOrbit::Detail::Event::Rollback)];
+            reuse += p->events[static_cast<unsigned>(TaskOrbit::Detail::Event::Reuse)];
+        }
+        for (unsigned j = 0; j < 10; ++j) {
+            TaskOrbit::pop(q, *t, j);
+        }
+        TaskOrbit::Detail::Inspect::check(q);
+        ASSERT_FALSE(::testing::Test::HasFailure());
+    }
+    EXPECT_EQ(links, 1000u);
+    EXPECT_EQ(rollbacks, 1000u);
+    EXPECT_GT(reuse, 0u);
+    std::cout << "links=" << links << " rollback=" << rollbacks << " reuse=" << reuse << '\n';
 }
 }

@@ -26,7 +26,7 @@ struct Account {
 };
 
 struct Load {
-    unsigned producers, consumers, items, seed, timeout;
+    unsigned producers, consumers, items, seed, timeout, capacity = 0;
 };
 
 struct Trial {
@@ -54,7 +54,7 @@ struct Trial {
     /// Creates private ledgers and a bounded queue from validated load.
     /// Exclusive setup. No return value. May throw on allocation failure.
     explicit Trial(TaskOrbit::Load load)
-        : config(load), queue(std::bit_ceil(std::max(4u, load.producers + load.consumers)),
+        : config(load), queue(load.capacity ? load.capacity : std::bit_ceil(load.producers + load.consumers),
                               load.producers + load.consumers, 12, 12),
           published(load.items), accounts(load.producers + load.consumers) {}
 
@@ -157,8 +157,13 @@ struct Trial {
     /// No parameters. Returns false on failed accounting, aborts after a stall.
     bool run() {
         std::vector<std::jthread> workers;
-        for (unsigned id = 0; id < accounts.size(); ++id) {
-            workers.emplace_back(&TaskOrbit::Trial::work, this, id);
+        try {
+            for (unsigned id = 0; id < accounts.size(); ++id) {
+                workers.emplace_back(&TaskOrbit::Trial::work, this, id);
+            }
+        } catch (...) {
+            failed.store(true);
+            throw;
         }
         auto last = std::chrono::steady_clock::now();
         unsigned previous = 0;
