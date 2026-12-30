@@ -79,7 +79,8 @@ namespace TaskOrbit {
 struct Pause {
     TaskOrbit::Detail::Event event;
     std::uint64_t filter;
-    std::binary_semaphore hit{0}, resume{0};
+    std::binary_semaphore hit{0};
+    std::counting_semaphore<2> resume{0};
     std::uint64_t value;
     TaskOrbit::Status status = TaskOrbit::Status::InvalidParticipant;
     std::uint64_t count = 0;

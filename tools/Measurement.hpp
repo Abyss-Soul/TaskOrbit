@@ -6,6 +6,7 @@
 #include "Ring.hpp"
 #endif
 #include <atomic>
+#include <cstdlib>
 #include <ctime>
 #include <iomanip>
 #include <iostream>
@@ -48,13 +49,13 @@ struct Sample {
     std::uint64_t firstAfter{};
 #ifdef TASKORBIT_TRACE
     TaskOrbit::Histogram growth, preparing;
-    std::uint64_t begin{}, prepared{}, links{}, rollbacks{}, scans{}, reclaimed{}, retired{},
+    std::uint64_t width{}, fqRetry{}, aqRetry{}, fqHelp{}, aqHelp{}, begin{}, prepared{}, links{}, rollbacks{}, scans{}, reclaimed{}, retired{},
                   blocked{}, retries{}, helps{};
     inline static thread_local TaskOrbit::Sample* current = nullptr;
 
-    /// Records event for one worker, ignoring coordinates, on diagnostic builds.
+    /// Records event and ring width, ignoring the second coordinate, on diagnostic builds.
     /// Only the owning worker writes this sample. No return value.
-    static void observe(TaskOrbit::Detail::Event event, std::uint64_t, std::uint64_t) noexcept {
+    static void observe(TaskOrbit::Detail::Event event, std::uint64_t width, std::uint64_t) noexcept {
         auto& s = *TaskOrbit::Sample::current;
         if (event == TaskOrbit::Detail::Event::Scan) {
             ++s.scans;
@@ -72,6 +73,12 @@ struct Sample {
             s.reclaimed += event == TaskOrbit::Detail::Event::Reuse;
             s.retired += event == TaskOrbit::Detail::Event::Retired;
             s.blocked += event == TaskOrbit::Detail::Event::Blocked;
+            if (event == TaskOrbit::Detail::Event::Retry) {
+                ++(width == s.width ? s.fqRetry : s.aqRetry);
+            }
+            if (event == TaskOrbit::Detail::Event::Help) {
+                ++(width == s.width ? s.fqHelp : s.aqHelp);
+            }
             s.retries += event == TaskOrbit::Detail::Event::Retry;
             s.helps += event == TaskOrbit::Detail::Event::Help;
         }
@@ -112,7 +119,7 @@ struct Measurement {
     TaskOrbit::Control reference;
     std::vector<TaskOrbit::Sample> samples;
     std::latch ready, go{1};
-    std::atomic<unsigned> phase{}, pending, running{};
+    std::atomic<unsigned> phase{}, pending, running{}, heartbeat{};
     std::atomic<bool> reserved{};
     std::atomic<bool> stop{}, failed{};
     std::uint64_t start{}, key, reserveStart{}, reserveEnd{}, allocationTime{}, cpuStart{};
@@ -165,6 +172,7 @@ struct Measurement {
         auto token = queue ? queue->tryRegister() : std::optional<TaskOrbit::Participant>{};
         auto& s = samples[id];
 #ifdef TASKORBIT_TRACE
+        s.width = args.capacity;
         TaskOrbit::Sample::current = &s;
         TaskOrbit::Detail::observer = TaskOrbit::Sample::observe;
 #endif
@@ -172,6 +180,10 @@ struct Measurement {
         const bool paired = args.mode == "control" || args.mode == "pair";
         std::array<std::uint64_t, 256> words{};
         std::array<bool, 4096> probes{};
+        std::array<std::uint64_t, 4096> input{};
+        for (unsigned j = 0; j < input.size(); ++j) {
+            input[j] = key ^ j;
+        }
         std::minstd_rand random(args.seed + id);
         for (auto& bit : probes) {
             bit = args.sample && random() % args.sample == 0;
@@ -182,6 +194,8 @@ struct Measurement {
         ready.count_down();
         go.wait();
         std::uint64_t next = id + 1, lastBlocked = 0, attempts = 0;
+        unsigned announced = UINT32_MAX;
+        bool draining = false;
         while (!failed.load() && !stop.load()) {
             const auto tick = phase.load();
             std::uint64_t n = writer ? args.input : args.output;
@@ -199,15 +213,16 @@ struct Measurement {
             }
             if (writer) {
                 for (unsigned j = 0; j < n; ++j) {
-                    words[j] = (next + j * args.producers) ^ key;
+                    const auto sequence = next + j * args.producers;
+                    words[j] = input[sequence & 4095] ^ (sequence & ~std::uint64_t{4095});
                 }
             }
             const bool probe = probes[attempts++ % probes.size()];
             const auto begin = probe ? TaskOrbit::now() : 0;
             const auto count = transfer(token ? &*token : nullptr, writer, words.data(), n);
             const bool timed = args.rate || probe || args.initial != args.limit;
-            const auto finish = timed ? TaskOrbit::now() - start : 0;
-            const auto slot = timed ? std::min<std::uint64_t>(args.seconds, finish / 1000000000)
+            auto finish = timed ? TaskOrbit::now() - start : 0;
+            auto slot = timed ? std::min<std::uint64_t>(args.seconds, finish / 1000000000)
                                     : phase.load();
             auto& w = s.windows[slot];
             if (probe && slot < args.seconds) {
@@ -233,14 +248,25 @@ struct Measurement {
                 if (!paired) {
                     continue;
                 }
+                const auto readStart = probe ? TaskOrbit::now() : 0;
                 if (args.mode == "pair" && count && transfer(&*token, false, words.data(), 1) != 1) {
                     failed.store(true);
                     break;
                 }
+                finish = timed ? TaskOrbit::now() - start : 0;
+                slot = timed ? std::min<std::uint64_t>(args.seconds, finish / 1000000000) : phase.load();
+                if (probe && slot < args.seconds) {
+                    s.pop.record(finish + start - readStart);
+                }
             }
-            ++w.reads;
-            w.popped += count;
-            w.empty += !writer && count < n;
+            auto& read = s.windows[slot];
+            ++read.reads;
+            read.popped += count;
+            read.empty += !writer && count < n;
+            if (count && announced != tick) {
+                heartbeat.fetch_add(1, std::memory_order_relaxed);
+                announced = tick;
+            }
             for (unsigned i = 0; i < count; ++i) {
                 s.out.accept(words[i]);
                 if (args.rate && probes[((words[i] ^ key) + id) % probes.size()]) {
@@ -249,7 +275,7 @@ struct Measurement {
                         failed.store(true);
                         break;
                     }
-                    w.latency.record(finish - scheduled);
+                    read.latency.record(finish - scheduled);
                     if (slot < args.seconds && i == 0) {
                         s.front.record(finish - scheduled);
                     }
@@ -259,13 +285,10 @@ struct Measurement {
                 }
             }
             if (!writer && !count && !pending.load()) {
-                // Recheck after observing all producers done, since the first empty may predate them.
-                if (transfer(token ? &*token : nullptr, false, words.data(), 1) == 0) {
+                if (draining) {
                     break;
                 }
-                s.out.accept(words[0]);
-                ++w.popped;
-                ++w.reads;
+                draining = true;
             }
         }
         if (writer) {
@@ -288,6 +311,8 @@ struct Measurement {
             go.count_down();
             throw;
         }
+        std::vector<std::uint64_t> boundaries(args.seconds + 1);
+        unsigned stalled = 0, previous = 0;
         ready.wait();
         cpuStart = std::clock();
         start = TaskOrbit::now();
@@ -299,6 +324,14 @@ struct Measurement {
                 std::this_thread::sleep_for(std::chrono::nanoseconds(target - now));
             }
             phase.store(i);
+            boundaries[i - 1] = TaskOrbit::now() - start;
+            const auto current = heartbeat.load();
+            stalled = current == previous ? stalled + 1 : 0;
+            previous = current;
+            if (stalled >= 10 && !failed.load()) {
+                std::cerr << "stalled at second " << i << " pending=" << pending.load() << std::endl;
+                std::abort();
+            }
             if (i == args.seconds / 2 && args.initial < args.limit) {
                 reserveStart = TaskOrbit::now() - start;
                 const auto result = queue->reserveSegments(args.limit);
@@ -313,6 +346,7 @@ struct Measurement {
                 break;
             }
         }
+        const double windowCpu = double(std::clock() - cpuStart) / CLOCKS_PER_SEC;
         while (running.load() && !failed.load()) {
             if (TaskOrbit::now() - start > (args.seconds + 120ull) * 1000000000) {
                 stop.store(true);
@@ -322,6 +356,7 @@ struct Measurement {
         }
         threads.clear();
         const auto elapsed = TaskOrbit::now() - start;
+        boundaries.back() = elapsed;
         const double cpu = double(std::clock() - cpuStart) / CLOCKS_PER_SEC;
         std::vector<TaskOrbit::Window> windows(args.seconds + 1);
         TaskOrbit::Histogram push, pop, front, back;
@@ -349,16 +384,17 @@ struct Measurement {
             elapsed <= (args.seconds + 120ull) * 1000000000;
         if (report || !valid) {
 #ifdef TASKORBIT_TRACE
-            std::cout << "thread,links,rollbacks,scans,reused,retired,blocked,retries,helps,prepare99_ns,growth99_ns\n";
+            std::cout << "thread,links,rollbacks,scans,reused,retired,blocked,retries,helps,prepare99_ns,growth99_ns,fq_retry,aq_retry,fq_help,aq_help\n";
             for (unsigned i = 0; i < samples.size(); ++i) {
                 const auto& s = samples[i];
                 std::cout << i << ',' << s.links << ',' << s.rollbacks << ',' << s.scans << ','
                           << s.reclaimed << ',' << s.retired << ',' << s.blocked << ',' << s.retries
                           << ',' << s.helps << ',' << s.preparing.quantile(990) << ','
-                          << s.growth.quantile(990) << '\n';
+                          << s.growth.quantile(990) << ',' << s.fqRetry << ',' << s.aqRetry << ','
+                          << s.fqHelp << ',' << s.aqHelp << '\n';
             }
 #endif
-            std::cout << "second,A,E,D,write_calls,read_calls,empty,pressure,partial,affected,samples,p99_ns,p999_ns\n";
+            std::cout << "second,A,E,D,write_calls,read_calls,empty,pressure,partial,affected,samples,p99_ns,p999_ns,boundary_ns\n";
             TaskOrbit::Window total;
             std::uint64_t actual = 0;
             TaskOrbit::Histogram measured;
@@ -373,11 +409,11 @@ struct Measurement {
                     : total.pushed) << ',' << total.pushed << ',' << total.popped << ',' << w.writes
                     << ',' << w.reads << ',' << w.empty << ',' << w.pressure << ',' << w.partial
                     << ',' << w.affected << ',' << w.latency.count << ',' << w.latency.quantile(990)
-                    << ',' << w.latency.quantile(999) << '\n';
+                    << ',' << w.latency.quantile(999) << ',' << boundaries[i] << '\n';
             }
             std::cout << "mode,P,C,S,I,M,in,out,seed,warm,seconds,rate,sample,profile,D_window,D_final,sum,mix,"
                          "cpu_s,ns,min,max,push_n,push99,pop_n,pop99,e2e_n,e2e99,e2e999,allocation_ns,"
-                         "reserve_start,reserve_end,ready,first_after,first_n,first99,last_n,last99,valid\n"
+                         "reserve_start,reserve_end,ready,first_after,first_n,first99,last_n,last99,window_cpu_s,valid\n"
                       << args.mode << ',' << args.producers << ',' << args.consumers << ',' << args.capacity
                       << ',' << args.initial << ',' << args.limit << ',' << args.input << ',' << args.output
                       << ',' << args.seed << ',' << args.warm << ',' << args.seconds << ',' << args.rate
@@ -388,7 +424,7 @@ struct Measurement {
                       << ',' << measured.quantile(999) << ',' << allocationTime << ',' << reserveStart
                       << ',' << reserveEnd << ',' << (prepared ? prepared : args.initial) << ','
                       << (first == UINT64_MAX ? 0 : first) << ',' << front.count << ',' << front.quantile(990)
-                      << ',' << back.count << ',' << back.quantile(990) << ',' << valid << '\n';
+                      << ',' << back.count << ',' << back.quantile(990) << ',' << windowCpu << ',' << valid << '\n';
         }
         return valid;
     }

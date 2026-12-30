@@ -99,6 +99,8 @@ TEST(Drivers, Adapters) {
         TaskOrbit::Measurement point(params);
         EXPECT_TRUE(point.run(false));
         EXPECT_EQ(point.samples[0].in.count, params.rate * params.seconds);
+        EXPECT_GT(point.samples[0].push.count, 0u);
+        EXPECT_GT(point.samples[pair ? 0 : 1].pop.count, 0u);
     }
 }
 }

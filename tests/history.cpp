@@ -89,12 +89,15 @@ TEST(Model, Natural) {
                     }
                 }
                 auto reader = q.tryRegister();
+                ASSERT_TRUE(reader);
                 std::vector<std::uint64_t> drain;
                 std::uint64_t out{};
-                while (q.tryPop(*reader, out) == TaskOrbit::Status::Ok) {
+                TaskOrbit::Status status;
+                while ((status = q.tryPop(*reader, out)) == TaskOrbit::Status::Ok) {
                     drain.push_back(out);
                     ASSERT_LE(drain.size(), 9u);
                 }
+                ASSERT_EQ(status, TaskOrbit::Status::Empty);
                 if (!TaskOrbit::explains(history, initial, drain)) {
                     for (const auto& op : history) {
                         std::cerr << op.start << ',' << op.finish << ',' << op.thread << ','
