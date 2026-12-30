@@ -1,5 +1,9 @@
 #include <TaskOrbit/LockFreeQueue.hpp>
+#include <algorithm>
 #include <array>
+#include <functional>
+#include <utility>
+#include <stdexcept>
 #include <barrier>
 #include <gtest/gtest.h>
 #include <thread>

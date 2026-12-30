@@ -47,6 +47,8 @@ struct Pin {
         }
     }
 
+    Pin(const TaskOrbit::Detail::Pin&) = delete;
+
     /// Ends this thread's access before allowing reclamation.
     /// Requires exclusive slot ownership. No parameters or return value.
     ~Pin() {

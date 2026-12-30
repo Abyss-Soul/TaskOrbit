@@ -1,6 +1,8 @@
 #include "Segment.hpp"
 #include <array>
 #include <chrono>
+#include <functional>
+#include <utility>
 #include <gtest/gtest.h>
 #include <semaphore>
 #include <thread>
@@ -20,14 +22,38 @@ struct Inspect {
         queue.bound_ = bound;
     }
 
-    /// Checks quiescent registrations and the partition of payload indices in queue.
+    /// Checks quiescent registrations and the partition of payload indices in queue against expected live token count.
     /// No concurrent operations. No return value. Fails on missing or duplicate ownership.
-    static void check(TaskOrbit::LockFreeQueue& queue) {
+    static void check(TaskOrbit::LockFreeQueue& queue, unsigned expected = 1) {
+        std::vector<bool> linked(queue.ready_.load());
+        auto id = queue.head_.load();
+        for (;;) {
+            ASSERT_LT(id, linked.size());
+            ASSERT_FALSE(linked[id]);
+            linked[id] = true;
+            auto& ring = queue.entries_[id].segment->active;
+            const auto t = ring.tail.load();
+            const auto word = ring.cells[t % ring.width].load();
+            if (id == queue.tail_.load()) {
+                ASSERT_EQ((word >> 21) + 1, t / ring.width);
+                break;
+            }
+            ASSERT_EQ(word >> 21, t / ring.width);
+            ASSERT_GE(word & TaskOrbit::Detail::mask, queue.capacity_);
+            id = (word & TaskOrbit::Detail::mask) - queue.capacity_;
+        }
+        unsigned registered = 0;
         for (std::size_t i = 0; i < queue.participants_; ++i) {
+            registered += queue.records_[i].registered.load();
             EXPECT_EQ(queue.records_[i].hazard.load(), TaskOrbit::Detail::none);
         }
+        EXPECT_EQ(registered, expected);
         for (std::size_t i = 0; i < queue.ready_.load(); ++i) {
             auto& e = queue.entries_[i];
+            EXPECT_EQ(linked[i], e.state.load() == TaskOrbit::Detail::InUse);
+            if (e.state.load() == TaskOrbit::Detail::Retired) {
+                EXPECT_EQ(e.segment->active.head.load(), e.segment->active.tail.load());
+            }
             EXPECT_NE(e.state.load(), TaskOrbit::Detail::Checking);
             if (e.state.load() == TaskOrbit::Detail::Free) {
                 continue;
@@ -107,7 +133,10 @@ struct Pause {
           std::uint64_t input = 99, std::uint64_t coordinate = TaskOrbit::Detail::none)
         : event(point), filter(coordinate), value(input),
           thread(&TaskOrbit::Pause::run, this, std::ref(queue), kind) {
-        EXPECT_TRUE(hit.try_acquire_for(std::chrono::seconds(5))) << static_cast<int>(point);
+        if (!hit.try_acquire_for(std::chrono::seconds(5))) {
+            finish();
+            throw std::runtime_error("missed event " + std::to_string(static_cast<int>(point)));
+        }
     }
 
     /// Resumes and joins the worker once, even on assertion failure.
@@ -185,7 +214,7 @@ TEST(S05, Publication) {
         p.finish();
         EXPECT_EQ(p.status, TaskOrbit::Status::Ok);
         TaskOrbit::pop(q, *c, first ? 2 : 1);
-        TaskOrbit::Detail::Inspect::check(q);
+        TaskOrbit::Detail::Inspect::check(q, 2);
     }
 }
 
