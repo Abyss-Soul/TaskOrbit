@@ -6,6 +6,9 @@
 #include <gtest/gtest.h>
 #include <iostream>
 #include <thread>
+#include <unordered_set>
+#include <stdexcept>
+#include <functional>
 
 namespace TaskOrbit {
 struct Call {
@@ -107,13 +110,38 @@ TEST(Model, Natural) {
 
 /// Enumerates call, effect and return events of one two-item producer and single peers.
 /// Private state only. Input phases, fifo and operations describe a partial history.
+/// Initial is the starting item count. Seen stores equivalent completed outcomes.
 /// Returns complete schedule count for producers of total workers at event time.
 std::uint64_t explore(unsigned producers, unsigned total, unsigned time, unsigned initial,
                       std::array<unsigned, 4> phases, std::deque<std::uint64_t>& fifo,
-                      std::array<TaskOrbit::Operation, 5>& operations) {
+                      std::array<TaskOrbit::Operation, 5>& operations,
+                      std::unordered_set<std::uint64_t>& seen) {
+    if (total > phases.size()) {
+        throw std::invalid_argument("too many model actors");
+    }
     if (time == total * 3 + 1) {
         // Replay only the forced precedence and the final sequence, independent of effect times.
-        const std::vector<TaskOrbit::Operation> h(operations.begin(), operations.begin() + total + 1);
+        // At most 25 precedence bits and ten three-bit results in this fixed script.
+        std::uint64_t key = 1;
+        for (unsigned i = 0; i <= total; ++i) {
+            const auto& op = operations[i];
+            for (unsigned j = 0; j <= total; ++j) {
+                key = (key << 1) | (operations[j].finish < op.start);
+            }
+            if (op.action != TaskOrbit::Action::Push) {
+                key = (key << 3) | (op.action == TaskOrbit::Action::Empty ? 0 : op.value & 7);
+            }
+        }
+        for (const auto value : fifo) {
+            key = (key << 3) | (value & 7);
+        }
+        if (!seen.insert(key).second) {
+            return 1;
+        }
+        std::vector<TaskOrbit::Operation> h;
+        for (unsigned i = 0; i <= total; ++i) {
+            h.push_back(operations[i]);
+        }
         if (!TaskOrbit::explains(h, std::deque<std::uint64_t>(initial, 77), {fifo.begin(), fifo.end()})) {
             throw std::logic_error("generated legal execution rejected");
         }
@@ -154,7 +182,7 @@ std::uint64_t explore(unsigned producers, unsigned total, unsigned time, unsigne
             }
         }
         ++phases[i];
-        paths += TaskOrbit::explore(producers, total, time + 1, initial, phases, fifo, operations);
+        paths += TaskOrbit::explore(producers, total, time + 1, initial, phases, fifo, operations, seen);
         --phases[i];
         if (effect && push) {
             fifo.pop_back();
@@ -173,7 +201,11 @@ TEST(Model, Enumerate) {
             std::array<TaskOrbit::Operation, 5> ops{};
             for (unsigned n : {0u, 1u, 4u, 5u}) {
                 std::deque<std::uint64_t> fifo(n, 77);
-                const auto paths = TaskOrbit::explore(p, p + c, 0, n, {}, fifo, ops);
+                std::unordered_set<std::uint64_t> seen;
+                const auto paths = TaskOrbit::explore(p, p + c, 0, n, {}, fifo, ops, seen);
+                std::cout << p << "P" << c << "C n=" << n << " histories=" << paths
+                          << " distinct=" << seen.size() << '\n';
+                EXPECT_THROW(TaskOrbit::explore(p, 5, 0, n, {}, fifo, ops, seen), std::invalid_argument);
                 EXPECT_EQ(paths, (std::array{35u, 4200u, 1201200u}[p + c - 2]));
                 EXPECT_EQ(fifo.size(), n);
             }

@@ -2,6 +2,9 @@
 
 #include "Metrics.hpp"
 #include <TaskOrbit/LockFreeQueue.hpp>
+#ifdef TASKORBIT_TRACE
+#include "Ring.hpp"
+#endif
 #include <atomic>
 #include <ctime>
 #include <iomanip>
@@ -40,9 +43,43 @@ struct Window {
 
 struct Sample {
     TaskOrbit::Digest in, out;
-    TaskOrbit::Histogram push, pop;
+    TaskOrbit::Histogram push, pop, front, back;
     std::vector<TaskOrbit::Window> windows;
     std::uint64_t firstAfter{};
+#ifdef TASKORBIT_TRACE
+    TaskOrbit::Histogram growth, preparing;
+    std::uint64_t begin{}, prepared{}, links{}, rollbacks{}, scans{}, reclaimed{}, retired{},
+                  blocked{}, retries{}, helps{};
+    inline static thread_local TaskOrbit::Sample* current = nullptr;
+
+    /// Records event for one worker, ignoring coordinates, on diagnostic builds.
+    /// Only the owning worker writes this sample. No return value.
+    static void observe(TaskOrbit::Detail::Event event, std::uint64_t, std::uint64_t) noexcept {
+        auto& s = *TaskOrbit::Sample::current;
+        if (event == TaskOrbit::Detail::Event::Scan) {
+            ++s.scans;
+            if (!s.begin) {
+                s.begin = TaskOrbit::now();
+            }
+        } else if (event == TaskOrbit::Detail::Event::Prepared) {
+            s.prepared = TaskOrbit::now();
+            s.preparing.record(s.prepared - s.begin);
+        } else if (event == TaskOrbit::Detail::Event::Linked) {
+            s.growth.record(TaskOrbit::now() - s.begin);
+            ++s.links;
+        } else {
+            s.rollbacks += event == TaskOrbit::Detail::Event::Rollback;
+            s.reclaimed += event == TaskOrbit::Detail::Event::Reuse;
+            s.retired += event == TaskOrbit::Detail::Event::Retired;
+            s.blocked += event == TaskOrbit::Detail::Event::Blocked;
+            s.retries += event == TaskOrbit::Detail::Event::Retry;
+            s.helps += event == TaskOrbit::Detail::Event::Help;
+        }
+        if (event == TaskOrbit::Detail::Event::Release) {
+            s.begin = 0;
+        }
+    }
+#endif
 };
 
 struct Control {
@@ -127,6 +164,10 @@ struct Measurement {
     void work(unsigned id) {
         auto token = queue ? queue->tryRegister() : std::optional<TaskOrbit::Participant>{};
         auto& s = samples[id];
+#ifdef TASKORBIT_TRACE
+        TaskOrbit::Sample::current = &s;
+        TaskOrbit::Detail::observer = TaskOrbit::Sample::observe;
+#endif
         const bool writer = id < args.producers;
         const bool paired = args.mode == "control" || args.mode == "pair";
         std::array<std::uint64_t, 256> words{};
@@ -209,6 +250,12 @@ struct Measurement {
                         break;
                     }
                     w.latency.record(finish - scheduled);
+                    if (slot < args.seconds && i == 0) {
+                        s.front.record(finish - scheduled);
+                    }
+                    if (slot < args.seconds && i + 1 == count) {
+                        s.back.record(finish - scheduled);
+                    }
                 }
             }
             if (!writer && !count && !pending.load()) {
@@ -277,7 +324,7 @@ struct Measurement {
         const auto elapsed = TaskOrbit::now() - start;
         const double cpu = double(std::clock() - cpuStart) / CLOCKS_PER_SEC;
         std::vector<TaskOrbit::Window> windows(args.seconds + 1);
-        TaskOrbit::Histogram push, pop;
+        TaskOrbit::Histogram push, pop, front, back;
         TaskOrbit::Digest sent, got;
         std::uint64_t first = UINT64_MAX, minimum = UINT64_MAX, maximum = 0;
         for (const auto& s : samples) {
@@ -285,6 +332,8 @@ struct Measurement {
             got.add(s.out);
             push.add(s.push);
             pop.add(s.pop);
+            front.add(s.front);
+            back.add(s.back);
             const auto delivered = std::max(s.in.count, s.out.count);
             minimum = std::min(minimum, delivered);
             maximum = std::max(maximum, delivered);
@@ -299,6 +348,16 @@ struct Measurement {
             (!args.rate || sent.count == plan.cumulative.back()) &&
             elapsed <= (args.seconds + 120ull) * 1000000000;
         if (report || !valid) {
+#ifdef TASKORBIT_TRACE
+            std::cout << "thread,links,rollbacks,scans,reused,retired,blocked,retries,helps,prepare99_ns,growth99_ns\n";
+            for (unsigned i = 0; i < samples.size(); ++i) {
+                const auto& s = samples[i];
+                std::cout << i << ',' << s.links << ',' << s.rollbacks << ',' << s.scans << ','
+                          << s.reclaimed << ',' << s.retired << ',' << s.blocked << ',' << s.retries
+                          << ',' << s.helps << ',' << s.preparing.quantile(990) << ','
+                          << s.growth.quantile(990) << '\n';
+            }
+#endif
             std::cout << "second,A,E,D,write_calls,read_calls,empty,pressure,partial,affected,samples,p99_ns,p999_ns\n";
             TaskOrbit::Window total;
             std::uint64_t actual = 0;
@@ -318,7 +377,7 @@ struct Measurement {
             }
             std::cout << "mode,P,C,S,I,M,in,out,seed,warm,seconds,rate,sample,profile,D_window,D_final,sum,mix,"
                          "cpu_s,ns,min,max,push_n,push99,pop_n,pop99,e2e_n,e2e99,e2e999,allocation_ns,"
-                         "reserve_start,reserve_end,ready,first_after,valid\n"
+                         "reserve_start,reserve_end,ready,first_after,first_n,first99,last_n,last99,valid\n"
                       << args.mode << ',' << args.producers << ',' << args.consumers << ',' << args.capacity
                       << ',' << args.initial << ',' << args.limit << ',' << args.input << ',' << args.output
                       << ',' << args.seed << ',' << args.warm << ',' << args.seconds << ',' << args.rate
@@ -328,7 +387,8 @@ struct Measurement {
                       << ',' << pop.quantile(990) << ',' << measured.count << ',' << measured.quantile(990)
                       << ',' << measured.quantile(999) << ',' << allocationTime << ',' << reserveStart
                       << ',' << reserveEnd << ',' << (prepared ? prepared : args.initial) << ','
-                      << (first == UINT64_MAX ? 0 : first) << ',' << valid << '\n';
+                      << (first == UINT64_MAX ? 0 : first) << ',' << front.count << ',' << front.quantile(990)
+                      << ',' << back.count << ',' << back.quantile(990) << ',' << valid << '\n';
         }
         return valid;
     }

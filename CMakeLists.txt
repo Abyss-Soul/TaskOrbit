@@ -50,7 +50,7 @@ target_link_libraries(TaskOrbitSchedules PRIVATE TaskOrbitTrace Threads::Threads
 add_test(NAME Schedules COMMAND TaskOrbitSchedules)
 set_tests_properties(Schedules PROPERTIES TIMEOUT 300)
 
-add_executable(TaskOrbitTests tests/platform.cpp tests/native.cpp tests/history.cpp tests/drivers.cpp tests/model.cpp)
+add_executable(TaskOrbitTests tests/platform.cpp tests/native.cpp tests/history.cpp tests/drivers.cpp tests/curves.cpp tests/model.cpp)
 target_include_directories(TaskOrbitTests PRIVATE src tools)
 target_link_libraries(TaskOrbitTests PRIVATE TaskOrbit Threads::Threads GTest::gtest_main)
 add_test(NAME Native COMMAND TaskOrbitTests)
@@ -72,3 +72,12 @@ add_test(NAME Bench COMMAND TaskOrbitBench bulk 2 2 8 2 2 4 2 42 1 1 0 0 flat)
 add_test(NAME BenchInvalid COMMAND TaskOrbitBench single 1 1 8 2 2 2 1 42 0 1 0 0 flat)
 set_tests_properties(BenchInvalid PROPERTIES WILL_FAIL TRUE)
 set_tests_properties(Bench BenchInvalid PROPERTIES TIMEOUT 150)
+
+add_executable(TaskOrbitPlot tools/plot.cpp)
+add_test(NAME PlotInvalid COMMAND TaskOrbitPlot)
+set_tests_properties(PlotInvalid PROPERTIES WILL_FAIL TRUE TIMEOUT 5)
+
+add_executable(TaskOrbitBenchTrace tools/bench.cpp)
+target_link_libraries(TaskOrbitBenchTrace PRIVATE TaskOrbitTrace Threads::Threads)
+add_test(NAME BenchTrace COMMAND TaskOrbitBenchTrace bulk 2 1 4 2 4 8 1 18 0 2 0 4 flat)
+set_tests_properties(BenchTrace PROPERTIES TIMEOUT 150)
