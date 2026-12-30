@@ -87,7 +87,14 @@ struct Pause {
         }
         auto token = queue.tryRegister();
         ASSERT_TRUE(token);
-        if (kind == 'w') {
+        if (kind == 'b' || kind == 'c') {
+            std::array<std::uint64_t, 2> buffer{value, value + 1};
+            const auto result = kind == 'b' ? queue.tryPushBulk(*token, buffer)
+                                            : queue.tryPopBulk(*token, buffer);
+            status = result.status;
+            count = result.count;
+            value = buffer[1];
+        } else if (kind == 'w') {
             status = queue.tryPush(*token, value);
         } else {
             status = queue.tryPop(*token, value);
@@ -439,6 +446,78 @@ TEST(S10, RevalidationS11) {
             }
             EXPECT_GE(old.life, 1u);
             TaskOrbit::Detail::Inspect::check(q);
+        }
+    }
+}
+
+/// Interrupts each batch direction after one completed element.
+/// Other tokens interleave freely. No parameters or result. Checks prefix ownership.
+TEST(S15, Interleave) {
+    TaskOrbit::LockFreeQueue q(2, 2, 4, 4);
+    auto t = q.tryRegister();
+    TaskOrbit::Pause p(q, 'b', TaskOrbit::Detail::Event::PushItem, 1);
+    TaskOrbit::push(q, *t, 3);
+    p.finish();
+    EXPECT_EQ(p.count, 2u);
+    TaskOrbit::Pause c(q, 'c', TaskOrbit::Detail::Event::PopItem);
+    TaskOrbit::pop(q, *t, 3);
+    c.finish();
+    EXPECT_EQ(c.count, 2u);
+    EXPECT_EQ(c.value, 2u);
+    TaskOrbit::Detail::Inspect::check(q);
+}
+
+/// Replays protected, retired and private states while a peer makes 32 deliveries.
+/// One controller per queue. No parameters or return. Reports missed gates or stalls.
+TEST(S17, Progress) {
+    struct Case {
+        char kind;
+        TaskOrbit::Detail::Event point;
+        unsigned fill = 1, drain = 0;
+    };
+    const Case cases[] = {
+        {'r', TaskOrbit::Detail::Event::Root}, {'r', TaskOrbit::Detail::Event::Protected},
+        {'r', TaskOrbit::Detail::Event::Verified}, {'r', TaskOrbit::Detail::Event::Release},
+        {'w', TaskOrbit::Detail::Event::Root}, {'w', TaskOrbit::Detail::Event::Protected},
+        {'w', TaskOrbit::Detail::Event::Verified}, {'w', TaskOrbit::Detail::Event::Release},
+        {'w', TaskOrbit::Detail::Event::Write}, {'w', TaskOrbit::Detail::Event::Publish},
+        {'w', TaskOrbit::Detail::Event::Published}, {'w', TaskOrbit::Detail::Event::Claimed},
+        {'r', TaskOrbit::Detail::Event::Ticket}, {'r', TaskOrbit::Detail::Event::Metadata},
+        {'r', TaskOrbit::Detail::Event::Claimed}, {'r', TaskOrbit::Detail::Event::Read},
+        {'r', TaskOrbit::Detail::Event::Publish}, {'r', TaskOrbit::Detail::Event::Published},
+        {'r', TaskOrbit::Detail::Event::Returned}, {'w', TaskOrbit::Detail::Event::Scan, 4},
+        {'w', TaskOrbit::Detail::Event::Reset, 4}, {'w', TaskOrbit::Detail::Event::Prepared, 4},
+        {'w', TaskOrbit::Detail::Event::Linked, 4}, {'w', TaskOrbit::Detail::Event::Tail, 4},
+        {'r', TaskOrbit::Detail::Event::End, 5, 4}, {'r', TaskOrbit::Detail::Event::Tail, 5, 4},
+        {'r', TaskOrbit::Detail::Event::Head, 5, 4}, {'r', TaskOrbit::Detail::Event::Retired, 5, 4},
+        {'w', TaskOrbit::Detail::Event::Checking, 32, 29},
+        {'w', TaskOrbit::Detail::Event::Reuse, 32, 29},
+        {'b', TaskOrbit::Detail::Event::PushItem}, {'c', TaskOrbit::Detail::Event::PopItem, 2},
+        {'m', TaskOrbit::Detail::Event::Allocate}, {'m', TaskOrbit::Detail::Event::BeforeReady},
+        {'m', TaskOrbit::Detail::Event::Ready}
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(static_cast<int>(test.point));
+        for (int repeat = 0; repeat < 100; ++repeat) {
+            TaskOrbit::LockFreeQueue q(4, 2, 8, test.kind == 'm' ? 2 : 8);
+            auto t = q.tryRegister();
+            for (unsigned i = 0; i < test.fill; ++i) {
+                TaskOrbit::push(q, *t, i);
+            }
+            for (unsigned i = 0; i < test.drain; ++i) {
+                TaskOrbit::pop(q, *t, i);
+            }
+            TaskOrbit::Pause p(q, test.kind, test.point);
+            std::uint64_t out = 0;
+            while (q.tryPop(*t, out) == TaskOrbit::Status::Ok) {
+            }
+            for (unsigned i = 0; i < 32; ++i) {
+                TaskOrbit::push(q, *t, 1000 + i);
+                TaskOrbit::pop(q, *t, 1000 + i);
+            }
+            p.finish();
+            TaskOrbit::Detail::Inspect::check(q);
+            ASSERT_FALSE(::testing::Test::HasFailure());
         }
     }
 }

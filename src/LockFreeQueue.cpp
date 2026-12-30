@@ -192,3 +192,37 @@ TaskOrbit::Status TaskOrbit::LockFreeQueue::tryPop(TaskOrbit::Participant& token
     out = value;
     return TaskOrbit::Status::Ok;
 }
+
+TaskOrbit::Batch TaskOrbit::LockFreeQueue::tryPushBulk(TaskOrbit::Participant& token,
+                                                       std::span<const std::uint64_t> input) noexcept {
+    if (token.owner_ != this) {
+        return {0, TaskOrbit::Status::InvalidParticipant};
+    }
+    std::size_t n = 0;
+    for (const auto value : input) {
+        const auto status = tryPush(token, value);
+        if (status != TaskOrbit::Status::Ok) {
+            return {n, status};
+        }
+        ++n;
+        TaskOrbit::Detail::trace(TaskOrbit::Detail::Event::PushItem, n);
+    }
+    return {n, TaskOrbit::Status::Ok};
+}
+
+TaskOrbit::Batch TaskOrbit::LockFreeQueue::tryPopBulk(TaskOrbit::Participant& token,
+                                                      std::span<std::uint64_t> output) noexcept {
+    if (token.owner_ != this) {
+        return {0, TaskOrbit::Status::InvalidParticipant};
+    }
+    std::size_t n = 0;
+    for (auto& value : output) {
+        const auto status = tryPop(token, value);
+        if (status != TaskOrbit::Status::Ok) {
+            return {n, status};
+        }
+        ++n;
+        TaskOrbit::Detail::trace(TaskOrbit::Detail::Event::PopItem, n);
+    }
+    return {n, TaskOrbit::Status::Ok};
+}

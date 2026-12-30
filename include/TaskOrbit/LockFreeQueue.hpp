@@ -16,6 +16,11 @@ struct Inspect;
 
 enum class Status { Ok, Empty, NoSegment, InvalidParticipant, InvalidLimit, AllocationFailed };
 
+struct Batch {
+    std::size_t count;
+    TaskOrbit::Status status;
+};
+
 struct Reservation {
     std::uint64_t ready;
     TaskOrbit::Status status;
@@ -85,5 +90,14 @@ public:
     /// Removes the oldest value. Concurrent with distinct exclusive tokens.
     /// Writes exclusive out only on Ok. Returns Ok, Empty or InvalidParticipant.
     [[nodiscard]] TaskOrbit::Status tryPop(TaskOrbit::Participant& token, std::uint64_t& out) noexcept;
+    /// Publishes an ordered prefix of immutable input with an exclusive token.
+    /// Concurrent with peers. Returns count and Ok, NoSegment or InvalidParticipant.
+    [[nodiscard]] TaskOrbit::Batch tryPushBulk(TaskOrbit::Participant& token,
+                                              std::span<const std::uint64_t> input) noexcept;
+
+    /// Fills only a prefix of exclusive output, using an exclusive token.
+    /// Concurrent with peers. Returns count and Ok, Empty or InvalidParticipant.
+    [[nodiscard]] TaskOrbit::Batch tryPopBulk(TaskOrbit::Participant& token,
+                                             std::span<std::uint64_t> output) noexcept;
 };
 }
